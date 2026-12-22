@@ -426,7 +426,7 @@ impl Renderer {
             paint(WHITE),
         );
         button(play_or_pause(scene.timer_running), ui::TIMER_TOGGLE, true);
-        button(icon::RESET, ui::TIMER_RESET, true);
+        button(icon::RESET, ui::TIMER_RESET, scene.can_reset);
     }
 
     fn fill(&self, rect: &D2D_RECT_F, radius: f32, paint: Paint) {

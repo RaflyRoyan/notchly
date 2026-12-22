@@ -1,5 +1,7 @@
 //! Detects fullscreen apps on the primary monitor.
 
+use std::time::Duration;
+
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITOR_DEFAULTTONULL, MonitorFromWindow};
 use windows::Win32::UI::Accessibility::{
@@ -20,6 +22,41 @@ pub fn is_fullscreen(window: RECT, monitor: RECT, zoomed: bool, caption: bool) -
         && window.right >= monitor.right
         && window.bottom >= monitor.bottom;
     covers && !(zoomed && caption)
+}
+
+/// Events can come before Windows reports the new state, with no event after it:
+/// a new foreground window, or a title bar removed after the last move. By this
+/// time the change is complete.
+const SETTLED: Duration = Duration::from_millis(300);
+
+/// Plans one more check after window changes.
+#[derive(Default)]
+pub struct Recheck {
+    due: Option<Duration>,
+    /// When the latest change has settled.
+    settled: Duration,
+}
+
+impl Recheck {
+    /// Does not move a planned check, so a stream of changes cannot delay it.
+    pub fn changed(&mut self, now: Duration) {
+        self.settled = now + SETTLED;
+        self.due.get_or_insert(self.settled);
+    }
+
+    pub fn due(&self) -> Option<Duration> {
+        self.due
+    }
+
+    /// Whether to check now. Plans another check if there were changes since this
+    /// one was planned.
+    pub fn take(&mut self, now: Duration) -> bool {
+        if self.due.is_none_or(|due| now < due) {
+            return false;
+        }
+        self.due = (now < self.settled).then_some(self.settled);
+        true
+    }
 }
 
 /// A WinEvent hook that is removed on drop.
@@ -155,5 +192,42 @@ unsafe fn covers(window: HWND, area: RECT) -> bool {
         }
         let caption = GetWindowLongW(window, GWL_STYLE) as u32 & WS_CAPTION.0 == WS_CAPTION.0;
         is_fullscreen(rect, area, IsZoomed(window).as_bool(), caption)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn rechecks_once_after_a_change() {
+        let mut recheck = Recheck::default();
+        assert_eq!(recheck.due(), None);
+        recheck.changed(ms(0));
+        assert_eq!(recheck.due(), Some(ms(300)));
+        assert!(!recheck.take(ms(299)));
+        assert!(recheck.take(ms(300)));
+        assert!(!recheck.take(ms(301)));
+        assert_eq!(recheck.due(), None);
+    }
+
+    #[test]
+    fn a_stream_of_changes_is_rechecked_during_and_after() {
+        let mut recheck = Recheck::default();
+        let mut checks = vec![];
+        for t in 0..2000 {
+            if t <= 1000 && t % 8 == 0 {
+                recheck.changed(ms(t));
+            }
+            if recheck.take(ms(t)) {
+                checks.push(t);
+            }
+        }
+        // The last one comes 300 ms after the last change.
+        assert_eq!(checks, [300, 596, 892, 1188, 1300]);
     }
 }

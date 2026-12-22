@@ -80,6 +80,7 @@ pub struct Scene {
     pub timer_running: bool,
     /// Running or paused.
     pub timer_active: bool,
+    pub can_reset: bool,
 }
 
 pub struct App {
@@ -162,7 +163,13 @@ impl App {
             timer_label: format!("{name} {:02}:{:02}", left / 60, left % 60),
             timer_running: status == Status::Running,
             timer_active: status != Status::Idle,
+            can_reset: self.can_reset(),
         }
+    }
+
+    /// Idle outside a break is already at the start.
+    fn can_reset(&self) -> bool {
+        self.timer.status() != Status::Idle || self.timer.phase() == Phase::Break
     }
 
     fn click(&mut self, hit: Hit, now: Duration) -> Vec<Effect> {
@@ -205,8 +212,7 @@ impl App {
         match hit {
             Hit::TimerPreset if idle => self.timer.next_preset(),
             Hit::TimerToggle => self.timer.toggle(now),
-            // Idle outside a break is already at the start.
-            Hit::TimerReset if !idle || self.timer.phase() == Phase::Break => self.timer.reset(),
+            Hit::TimerReset if self.can_reset() => self.timer.reset(),
             _ => return vec![],
         }
         vec![Effect::Redraw]
@@ -447,6 +453,31 @@ mod tests {
         let shown = app.apply(Event::ToggleHidden, m(0));
         assert_eq!(shown, vec![Effect::Visibility]);
         assert!(app.visible());
+    }
+
+    #[test]
+    fn can_reset_matches_the_click() {
+        // Checks the flag, then whether a click does anything.
+        fn check(app: &mut App, at: Duration, expected: bool) {
+            assert_eq!(app.scene(at, 0, 0).can_reset, expected);
+            let effects = app.apply(Event::Click(Hit::TimerReset), at);
+            assert_eq!(effects == vec![Effect::Redraw], expected);
+        }
+        let mut app = App::new(true);
+        check(&mut app, m(0), false);
+        app.apply(Event::Click(Hit::TimerToggle), m(0));
+        check(&mut app, m(1), true);
+        check(&mut app, m(1), false);
+        // Paused.
+        app.apply(Event::Click(Hit::TimerToggle), m(1));
+        app.apply(Event::Click(Hit::TimerToggle), m(2));
+        check(&mut app, m(2), true);
+        // Idle, with the break waiting.
+        app.apply(Event::Click(Hit::TimerToggle), m(3));
+        app.apply(Event::Tick, m(28));
+        assert!(!app.scene(m(28), 0, 0).timer_active);
+        check(&mut app, m(28), true);
+        check(&mut app, m(28), false);
     }
 
     #[test]

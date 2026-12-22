@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, HRGN, InvalidateRect,
@@ -41,8 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Error, Result, w};
 
-use crate::fullscreen::Watcher;
 pub use crate::fullscreen::is_fullscreen;
+use crate::fullscreen::{Recheck, Watcher};
 use crate::render::Renderer;
 use crate::state::{App, Effect, Event};
 use crate::ui::{self, Hit, Reveal, Wake, to_px};
@@ -51,9 +51,8 @@ const WM_EVENTS: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 /// How long the pill stays open after a timer finishes.
 const FINISHED_OPEN: Duration = Duration::from_secs(5);
-/// The event for a new foreground window can come before Windows reports that
-/// window, with no event after it. By this time the change is complete.
-const FOREGROUND_SETTLED: Duration = Duration::from_millis(300);
+/// Wait before trying again to set up graphics.
+const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
 /// Window rectangle for `size` in DIP: centred on the top edge of `monitor`.
 pub fn pill_rect(monitor: RECT, dpi: u32, size: (f32, f32)) -> RECT {
@@ -65,6 +64,17 @@ pub fn pill_rect(monitor: RECT, dpi: u32, size: (f32, f32)) -> RECT {
         right: left + width,
         bottom: monitor.top + to_px(size.1, dpi),
     }
+}
+
+/// The number of seconds that the timer label shows.
+fn whole_seconds(left: Duration) -> u64 {
+    left.as_nanos().div_ceil(1_000_000_000) as u64
+}
+
+/// Whether the timer needs an `Event::Tick`: at the deadline, and while visible
+/// also when the label no longer shows `shown` seconds.
+fn tick_due(left: Option<Duration>, shown: Option<u64>, visible: bool) -> bool {
+    left.is_some_and(|left| left.is_zero() || (visible && shown != Some(whole_seconds(left))))
 }
 
 /// The window area without the transparent bottom corners, so that they do not
@@ -156,13 +166,15 @@ impl Window {
                 renderer: Some(Renderer::new(hwnd, screen.dpi, warp)?),
                 screen,
                 watcher: Watcher::new(Some(on_win_event)),
-                recheck: None,
+                recheck: Recheck::default(),
                 events: receiver,
                 app: App::new(true),
                 reveal: Reveal::new(animate.as_bool()),
                 shown: false,
                 size: None,
                 minute: (0, 0),
+                second: None,
+                retry: None,
                 drawn: 0.0,
                 dirty: true,
                 pointer: None,
@@ -341,11 +353,10 @@ struct Ui {
     hwnd: HWND,
     warp: bool,
     screen: Screen,
-    /// `None` after a failure; the next frame tries again.
+    /// `None` after a failure; the next frame or `retry` tries again.
     renderer: Option<Renderer>,
     watcher: Watcher,
-    /// When to look at the foreground window once more.
-    recheck: Option<Duration>,
+    recheck: Recheck,
     events: Receiver<Event>,
     app: App,
     reveal: Reveal,
@@ -354,6 +365,10 @@ struct Ui {
     size: Option<(f32, f32)>,
     /// Hour and minute at the last update.
     minute: (u16, u16),
+    /// Seconds left at the last tick of a running timer.
+    second: Option<u64>,
+    /// When to redraw after the renderer failed.
+    retry: Option<Duration>,
     /// Progress of the last frame.
     drawn: f32,
     /// The content changed since the last frame.
@@ -381,24 +396,19 @@ impl Ui {
         match input {
             // The pill may have grown under a resting pointer.
             Input::Paint => self.hover(now),
-            Input::Timer | Input::Resumed => {
-                self.apply(Event::Tick, now);
-                if self.recheck.is_some_and(|at| at <= now) {
-                    self.recheck = None;
-                    self.check_fullscreen(now);
-                }
-            }
+            // `catch_up` does the work.
+            Input::Timer => {}
+            Input::Resumed => self.apply(Event::Tick, now),
             Input::TimeChanged => self.dirty = true,
             Input::Events => {
                 while let Ok(event) = self.events.try_recv() {
                     self.apply(event, now);
                 }
             }
-            Input::Foreground => {
+            Input::Foreground | Input::WindowChanged(_) => {
                 self.check_fullscreen(now);
-                self.recheck = Some(now + FOREGROUND_SETTLED);
+                self.recheck.changed(now);
             }
-            Input::WindowChanged(_) => self.check_fullscreen(now),
             Input::ScreenChanged => {
                 if let Ok(screen) = Screen::primary() {
                     self.set_dpi(screen.dpi);
@@ -455,7 +465,32 @@ impl Ui {
                 }
             }
         }
-        self.update(now, paint);
+        // One reading for both, so that a minute change in between is not lost.
+        // SAFETY: no arguments.
+        let time = unsafe { GetLocalTime() };
+        self.catch_up(now, &time);
+        self.update(now, &time, paint);
+    }
+
+    /// Does everything that has fallen due. Runs after every input, because input
+    /// goes before `WM_TIMER` and each update replaces the timer.
+    fn catch_up(&mut self, now: Duration, time: &SYSTEMTIME) {
+        if self.recheck.take(now) {
+            self.check_fullscreen(now);
+        }
+        let left = self.app.timer_left(now);
+        if tick_due(left, self.second, self.app.visible()) {
+            self.apply(Event::Tick, now);
+            self.second = left.map(whole_seconds);
+        }
+        if self.minute != (time.wHour, time.wMinute) {
+            self.minute = (time.wHour, time.wMinute);
+            self.dirty = true;
+        }
+        if self.retry.is_some_and(|at| at <= now) {
+            self.retry = None;
+            self.dirty = true;
+        }
     }
 
     fn apply(&mut self, event: Event, now: Duration) {
@@ -486,19 +521,14 @@ impl Ui {
 
     /// Brings the window in line with the state, and plans the next wake-up. Runs
     /// after every input.
-    fn update(&mut self, now: Duration, paint: bool) {
-        // SAFETY: no arguments.
-        let time = unsafe { GetLocalTime() };
-        if self.minute != (time.wHour, time.wMinute) {
-            self.minute = (time.wHour, time.wMinute);
-            self.dirty = true;
-        }
+    fn update(&mut self, now: Duration, time: &SYSTEMTIME, paint: bool) {
+        let recheck = self.recheck.due().map(|at| at.saturating_sub(now));
         if !self.app.visible() {
             if self.shown {
                 self.hide(now);
             }
             // Only the end of a timer and the fullscreen check matter now.
-            let next = [self.app.timer_left(now), self.recheck_in(now)];
+            let next = [self.app.timer_left(now), recheck];
             self.wake_in(next.into_iter().flatten().min());
             return;
         }
@@ -543,14 +573,11 @@ impl Ui {
                 part
             });
         }
-        if let Some(recheck) = self.recheck_in(now) {
-            next = next.min(recheck);
+        let retry = self.retry.map(|at| at.saturating_sub(now));
+        for delay in [recheck, retry].into_iter().flatten() {
+            next = next.min(delay);
         }
         self.wake_in(Some(next));
-    }
-
-    fn recheck_in(&self, now: Duration) -> Option<Duration> {
-        self.recheck.map(|at| at.saturating_sub(now))
     }
 
     /// Sets the one-shot timer; each update replaces it. Windows waits for at
@@ -576,7 +603,7 @@ impl Ui {
         let scene = self.app.scene(now, hour.into(), minute.into());
         // Drawing fails when the graphics device is lost (`DXGI_ERROR_DEVICE_REMOVED`,
         // `DXGI_ERROR_DEVICE_RESET`, `D2DERR_RECREATE_TARGET`). Any failure gets
-        // one new renderer right away, then one per frame.
+        // one new renderer right away, then one per frame or `RENDERER_RETRY`.
         for _ in 0..2 {
             if self.renderer.is_none() {
                 self.renderer = Renderer::new(self.hwnd, self.screen.dpi, self.warp).ok();
@@ -589,6 +616,7 @@ impl Ui {
             }
             self.renderer = None;
         }
+        self.retry = self.renderer.is_none().then_some(now + RENDERER_RETRY);
         self.drawn = progress;
         self.dirty = false;
     }
@@ -796,6 +824,44 @@ mod tests {
                 bottom: 48
             }
         );
+    }
+
+    #[test]
+    fn ticks_once_per_displayed_second() {
+        let ms = Duration::from_millis;
+        assert!(!tick_due(None, None, true));
+        assert!(!tick_due(None, Some(5), true));
+        // 4.001 s and 5 s both read "00:05".
+        assert!(!tick_due(Some(ms(5000)), Some(5), true));
+        assert!(!tick_due(Some(ms(4001)), Some(5), true));
+        assert!(tick_due(Some(ms(4000)), Some(5), true));
+        assert!(tick_due(Some(ms(1200)), Some(5), true));
+        assert!(tick_due(Some(ms(4000)), None, true));
+        assert!(tick_due(Some(ms(0)), Some(1), true));
+    }
+
+    #[test]
+    fn hidden_timer_only_ticks_at_its_deadline() {
+        let ms = Duration::from_millis;
+        assert!(!tick_due(Some(ms(4000)), Some(5), false));
+        assert!(!tick_due(Some(ms(1)), None, false));
+        assert!(tick_due(Some(ms(0)), Some(5), false));
+    }
+
+    #[test]
+    fn frequent_input_does_not_delay_ticks() {
+        let mut shown = None;
+        let mut ticks = vec![];
+        for t in (0..=5500).step_by(8) {
+            let left = Duration::from_millis(5500 - t);
+            if tick_due(Some(left), shown, true) {
+                shown = Some(whole_seconds(left));
+                ticks.push((t, shown.unwrap()));
+            }
+        }
+        let expected = [(0, 6), (504, 5), (1504, 4), (2504, 3), (3504, 2), (4504, 1)];
+        assert_eq!(ticks, expected);
+        assert!(tick_due(Some(Duration::ZERO), shown, true));
     }
 
     #[test]
