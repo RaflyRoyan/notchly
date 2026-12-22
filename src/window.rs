@@ -168,6 +168,7 @@ impl Window {
                 watcher: Watcher::new(Some(on_win_event)),
                 recheck: Recheck::default(),
                 events: receiver,
+                outside: Box::new(|_| {}),
                 app: App::new(true),
                 reveal: Reveal::new(animate.as_bool()),
                 shown: false,
@@ -195,8 +196,13 @@ impl Window {
         self.sink.clone()
     }
 
-    /// Runs the message loop until the window closes.
-    pub fn run(self) -> Result<()> {
+    /// Runs the message loop until the window closes. Media and volume effects go
+    /// to `outside`, on this thread; it must not wait for anything.
+    pub fn run(self, outside: impl FnMut(Effect) + 'static) -> Result<()> {
+        if let Some(mut ui) = UI.take() {
+            ui.outside = Box::new(outside);
+            UI.set(Some(ui));
+        }
         let mut msg = MSG::default();
         let result = loop {
             // SAFETY: `msg` outlives both calls.
@@ -358,6 +364,8 @@ struct Ui {
     watcher: Watcher,
     recheck: Recheck,
     events: Receiver<Event>,
+    /// Carries out the effects that do not concern the window.
+    outside: Box<dyn FnMut(Effect)>,
     app: App,
     reveal: Reveal,
     shown: bool,
@@ -513,8 +521,8 @@ impl Ui {
                     self.reveal.open_for(now, FINISHED_OPEN);
                 }
             }
-            // Media and volume are not connected yet.
             Effect::Media(_) | Effect::SetVolume(_) | Effect::SetMute(_) | Effect::RebindVolume => {
+                (self.outside)(effect)
             }
         }
     }

@@ -79,3 +79,30 @@ Diam setelah animasi (WARP, tanpa musik): RAM 6,19 MB, CPU 0,0026%, `.exe` 0,25 
   CPU animasinya di sini tidak lebih rendah.
 - Tiap baris animasi berasal dari satu run. Run WARP lain selama 10 detik
   menghasilkan 2,3% satu core, jadi angkanya bervariasi menurut beban PC.
+
+## Task 6: musik (2026-12-22)
+
+PC yang sama seperti Task 1, mode WARP, monitor 1920 x 1080, skala 100%.
+
+### Cara ukur
+
+Sesi media uji milik sendiri (bukan pemutar pengguna) berstatus memutar, dengan
+judul, artis, dan sampul 3000 x 3000. Pil dibuka dua kali, dan lagu diganti 40
+kali berturut-turut dengan sampul bergantian. Setelah itu
+`measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik) dengan lagu tetap diputar.
+
+### Hasil
+
+| Keadaan | RAM (MB) | CPU (%) | `.exe` (MB) | Commit (MB) | WS (MB) |
+|---|---|---|---|---|---|
+| Musik tampil, pil belum pernah dibuka | 4,35 | - | 0,31 | 6,47 | 29,39 |
+| Setelah pil dibuka dan 40 lagu | 6,93 | - | 0,31 | 11,28 | 32,53 |
+| Diam, lagu diputar | 6,66 | 0,0000 | 0,31 | 10,94 | 32,34 |
+
+### Catatan
+
+- RAM naik sekitar 0,5 sampai 2 MB dari Task 5 (4,6 sampai 6,2 MB), masih jauh
+  di bawah batas 30 MB. `.exe` naik dari 0,25 menjadi 0,31 MB.
+- WS naik dari sekitar 17,5 menjadi 32 MB. Selisihnya dengan RAM adalah halaman
+  yang bisa dipakai bersama proses lain, misalnya DLL Windows.
+- Angka berasal dari satu run.

@@ -1,4 +1,5 @@
 mod fullscreen;
+pub mod media;
 pub mod render;
 pub mod state;
 pub mod timer;
