@@ -46,5 +46,36 @@ Antar-run selisihnya di bawah 0,2 MB.
 - Saat RAM PC hampir penuh, Windows bisa memangkas working set. Karena itu
   angka RAM bisa lebih tinggi di PC yang lega. `Commit` WARP (di bawah 5 MB)
   menunjukkan pemakaian memori privatnya memang kecil.
-- Angka ini untuk pil diam. CPU WARP saat animasi belum diukur.
+- Angka ini untuk pil diam. CPU saat animasi ada di bagian Task 5.
 - `--hardware` memakai GPU, untuk membandingkan lagi nanti.
+
+## Task 5: jendela interaktif (2026-12-22)
+
+PC yang sama seperti Task 1, monitor 1920 x 1080, skala 100%.
+
+### Cara ukur
+
+- Animasi: pil dibuka-tutup terus selama 30 detik dengan mengirim `WM_MOUSEMOVE`
+  ke jendelanya tiap 0,7 detik. Tiap siklus berisi 0,4 detik animasi dan jeda
+  tutup 0,3 detik. CPU dihitung dari waktu proses.
+- Diam: setelah animasi itu, `measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik).
+  Pengukuran 300 detik dilakukan di Task 9.
+- Hanya run dengan pil terlihat sepanjang pengukuran yang dicatat. Saat layar
+  terkunci pil tersembunyi, jadi run seperti itu tidak dihitung.
+
+### Hasil
+
+| Mode | CPU animasi (% satu core) | CPU animasi (% total, 20 core) | RAM awal (MB) | RAM setelah animasi (MB) | Commit setelah animasi (MB) |
+|---|---|---|---|---|---|
+| WARP, tanpa musik | 4,03 | 0,202 | 3,23 | 6,19 | 8,78 |
+| WARP, dengan sampul, judul, dan volume (data uji) | 6,30 | 0,315 | 3,35 | 7,22 | 11,24 |
+| Hardware, tanpa musik | 7,08 | 0,354 | 33,71 | 36,13 | 55,62 |
+
+Diam setelah animasi (WARP, tanpa musik): RAM 6,19 MB, CPU 0,0026%, `.exe` 0,25 MB.
+
+### Catatan
+
+- WARP tetap jauh di bawah batas 30 MB. Mode hardware tetap melewatinya, dan
+  CPU animasinya di sini tidak lebih rendah.
+- Tiap baris animasi berasal dari satu run. Run WARP lain selama 10 detik
+  menghasilkan 2,3% satu core, jadi angkanya bervariasi menurut beban PC.
