@@ -1,14 +1,21 @@
 //! Tray icon with its menu, and autostart.
 
+use std::io;
 use std::os::windows::ffi::OsStrExt;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, SetLastError, WPARAM,
+};
 use windows::Win32::System::Registry::{
     HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyIcon,
@@ -19,6 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{Error, PCWSTR, Result, w};
 
+use crate::backoff::Backoff;
 use crate::config::{self, Config};
 use crate::log;
 use crate::state::Event;
@@ -29,6 +37,8 @@ pub const WM_MENU: u32 = WM_APP + 2;
 /// Sent by the icon.
 const WM_ICON: u32 = WM_APP + 3;
 const ICON_ID: u32 = 1;
+/// How often to try to add the icon: over a little more than two minutes.
+const ATTEMPTS: u32 = 6;
 const ICON: &[u8] = include_bytes!("../assets/notchly.ico");
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
@@ -72,23 +82,31 @@ pub struct Tray {
     hwnd: HWND,
     /// The message that Explorer sends when it has a new, empty taskbar.
     taskbar_created: u32,
+    adding: Arc<Adding>,
+}
+
+/// Shared with the threads that add the icon.
+#[derive(Default)]
+struct Adding {
+    /// The latest thread; older ones stop. `Tray::remove` stops all.
+    latest: AtomicU32,
+    /// Held during a call to Explorer, so that no thread adds a removed icon.
+    calling: Mutex<()>,
 }
 
 impl Tray {
-    /// Shows the icon. If the taskbar does not exist yet, the icon follows when
-    /// `on_message` hears of it.
+    /// Does not show the icon yet: `on_message` must work before `add`.
     pub fn new(hwnd: HWND) -> Result<Tray> {
         // SAFETY: the name is static.
         let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
         if taskbar_created == 0 {
             return Err(Error::from_thread());
         }
-        let tray = Tray {
+        Ok(Tray {
             hwnd,
             taskbar_created,
-        };
-        tray.add();
-        Ok(tray)
+            adding: Arc::default(),
+        })
     }
 
     /// Handles a message to the window. `false` if it does not concern the tray.
@@ -106,46 +124,38 @@ impl Tray {
         true
     }
 
-    /// Adds the icon, or replaces it: this message also comes when the taskbar
-    /// changes its scale.
-    fn add(&self) {
-        self.remove();
-        match self.try_add() {
-            Ok(()) => log::solved("Memasang ikon tray"),
-            Err(error) => log::failed("Memasang ikon tray", error),
-        }
-    }
-
-    fn try_add(&self) -> Result<()> {
-        let mut data = self.data();
-        data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        data.uCallbackMessage = WM_ICON;
-        for (to, from) in data.szTip.iter_mut().zip("Notchly".encode_utf16()) {
-            *to = from;
-        }
-        // SAFETY: `data` outlives the call, and the taskbar copies the icon.
-        unsafe {
-            let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(self.hwnd));
-            data.hIcon = load_icon(size)?;
-            let added = Shell_NotifyIconW(NIM_ADD, &data).ok();
-            let _ = DestroyIcon(data.hIcon);
-            added
+    /// Shows the icon, or updates it: `TaskbarCreated` also comes when the taskbar
+    /// changes its scale. Explorer can take seconds to answer, for example at
+    /// login, so a thread of its own waits for it and tries again if necessary.
+    pub fn add(&self) {
+        let hwnd = self.hwnd.0 as isize;
+        let adding = self.adding.clone();
+        let this = adding.latest.fetch_add(1, Ordering::SeqCst) + 1;
+        let attempt = move || {
+            let _calling = adding
+                .calling
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            adding.latest.load(Ordering::SeqCst) != this
+                || log::checked("Memasang ikon tray", put_icon(HWND(hwnd as _))).is_some()
+        };
+        let thread =
+            std::thread::Builder::new().spawn(move || keep_trying(attempt, std::thread::sleep));
+        if let Err(error) = thread {
+            log::failed("Memulai ikon tray", error);
         }
     }
 
     /// Removes the icon. The window must still exist.
     pub fn remove(&self) {
+        self.adding.latest.fetch_add(1, Ordering::SeqCst);
+        let _calling = self
+            .adding
+            .calling
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
         // SAFETY: the data outlives the call. It fails if there is no icon.
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &self.data()) };
-    }
-
-    fn data(&self) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: ICON_ID,
-            ..Default::default()
-        }
+        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &icon_data(self.hwnd)) };
     }
 
     /// Shows the menu and does what the user chooses. Dispatches messages until
@@ -180,13 +190,8 @@ impl Tray {
     /// Shows the menu at the mouse pointer and waits until it closes. Dispatches
     /// messages meanwhile.
     pub fn show_menu(&self, state: MenuState) -> Option<MenuAction> {
-        match self.try_show_menu(state) {
-            Ok(id) => action(id, state),
-            Err(error) => {
-                log::failed("Membuka menu", error);
-                None
-            }
-        }
+        let id = log::checked("Membuka menu", self.try_show_menu(state))?;
+        action(id, state)
     }
 
     /// The id of the chosen item, or 0.
@@ -221,6 +226,50 @@ impl Tray {
     }
 }
 
+/// Runs `attempt` until it returns `true`, but only `ATTEMPTS` times.
+fn keep_trying(mut attempt: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) {
+    let mut backoff = Backoff::default();
+    for left in (0..ATTEMPTS).rev() {
+        if attempt() {
+            return;
+        }
+        if left > 0 {
+            sleep(backoff.pause());
+        }
+    }
+}
+
+fn icon_data(hwnd: HWND) -> NOTIFYICONDATAW {
+    NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: ICON_ID,
+        ..Default::default()
+    }
+}
+
+/// Makes Explorer show the icon of `hwnd`.
+fn put_icon(hwnd: HWND) -> Result<()> {
+    let mut data = icon_data(hwnd);
+    data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    data.uCallbackMessage = WM_ICON;
+    for (to, from) in data.szTip.iter_mut().zip("Notchly".encode_utf16()) {
+        *to = from;
+    }
+    // SAFETY: `data` outlives the calls, and the taskbar copies the icon.
+    unsafe {
+        let size = GetSystemMetricsForDpi(SM_CXSMICON, GetDpiForWindow(hwnd));
+        data.hIcon = load_icon(size)?;
+        // Adding an icon that exists fails, and it can exist although Explorer
+        // answered too late. So the change comes first.
+        let shown = Shell_NotifyIconW(NIM_MODIFY, &data)
+            .ok()
+            .or_else(|_| Shell_NotifyIconW(NIM_ADD, &data).ok());
+        let _ = DestroyIcon(data.hIcon);
+        shown
+    }
+}
+
 unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
     let checked = |on| if on { MF_CHECKED } else { MF_STRING };
     let toggle = if state.hidden {
@@ -240,10 +289,20 @@ unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
             .and_then(|()| add(checked(state.format_24h), FORMAT_24H, w!("Format 24 jam")))
             .and_then(|()| add(MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|()| add(MF_STRING, QUIT, w!("Keluar")))
-            .map(|()| {
-                let _ = SetForegroundWindow(owner);
+            .and_then(|()| {
+                let focused = SetForegroundWindow(owner).as_bool();
+                let focused = focused
+                    .then_some(())
+                    .ok_or_else(|| io::Error::other("ditolak Windows"));
+                log::checked("Memberi fokus ke menu", focused);
                 let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
-                TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0
+                // 0 means closed without a choice, or an error.
+                SetLastError(ERROR_SUCCESS);
+                let id = TrackPopupMenuEx(menu, flags.0, at.x, at.y, owner, None).0;
+                if id == 0 {
+                    GetLastError().ok()?;
+                }
+                Ok(id)
             });
         let _ = DestroyMenu(menu);
         chosen
@@ -276,7 +335,7 @@ fn load_icon(size: i32) -> Result<HICON> {
 }
 
 /// The registry value that starts this `.exe`: its path in quotes.
-fn run_command() -> std::io::Result<Vec<u16>> {
+fn run_command() -> io::Result<Vec<u16>> {
     let exe = std::env::current_exe()?;
     let quote = u16::from(b'"');
     let path = exe.as_os_str().encode_wide();
@@ -305,7 +364,7 @@ fn autostart() -> bool {
     read.is_ok() && value == command
 }
 
-fn set_autostart(on: bool) -> std::io::Result<()> {
+fn set_autostart(on: bool) -> io::Result<()> {
     // SAFETY: the pointer and the size describe `command`, which outlives the call.
     let result = unsafe {
         if on {
@@ -331,6 +390,24 @@ fn set_autostart(on: bool) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icon_is_tried_a_few_times() {
+        let run = |works_at| {
+            let (mut attempts, mut pauses) = (0, vec![]);
+            keep_trying(
+                || {
+                    attempts += 1;
+                    attempts == works_at
+                },
+                |pause| pauses.push(pause.as_secs()),
+            );
+            (attempts, pauses)
+        };
+        assert_eq!(run(1), (1, vec![]));
+        assert_eq!(run(3), (3, vec![5, 10]));
+        assert_eq!(run(99), (6, vec![5, 10, 20, 40, 60]));
+    }
 
     #[test]
     fn menu_switches_to_the_opposite() {

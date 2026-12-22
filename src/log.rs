@@ -22,6 +22,17 @@ static ERRORS: Mutex<Errors> = Mutex::new(Errors(BTreeMap::new()));
 /// Held while writing, apart from `ERRORS` so that `solved` never waits for the disk.
 static WRITING: Mutex<()> = Mutex::new(());
 
+#[cfg(test)]
+thread_local! {
+    static RECORD: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(vec![]) };
+}
+
+/// What this thread reported since the last call. Tests have no log file.
+#[cfg(test)]
+pub fn recorded() -> Vec<String> {
+    RECORD.take()
+}
+
 /// Makes `failed` write to `dir`, and logs panics, which otherwise leave no trace.
 pub fn start(dir: PathBuf) {
     let _ = DIR.set(dir.clone());
@@ -35,8 +46,10 @@ pub fn start(dir: PathBuf) {
 
 /// Logs that `task` failed. The same error is not repeated until `solved`.
 pub fn failed(task: &'static str, error: impl Into<io::Error>) {
-    let Some(dir) = DIR.get() else { return };
     let error = describe(error);
+    #[cfg(test)]
+    RECORD.with_borrow_mut(|record| record.push(format!("{task} gagal: {error}")));
+    let Some(dir) = DIR.get() else { return };
     let is_new = ERRORS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
@@ -50,10 +63,26 @@ pub fn failed(task: &'static str, error: impl Into<io::Error>) {
 /// Notes that `task` works, so that its next failure is news. Cheap enough for
 /// every frame.
 pub fn solved(task: &'static str) {
+    #[cfg(test)]
+    RECORD.with_borrow_mut(|record| record.push(format!("{task} beres")));
     ERRORS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .solved(task);
+}
+
+/// Logs whether `task` worked, and returns what it gave.
+pub fn checked<T>(task: &'static str, result: Result<T, impl Into<io::Error>>) -> Option<T> {
+    match result {
+        Ok(value) => {
+            solved(task);
+            Some(value)
+        }
+        Err(error) => {
+            failed(task, error);
+            None
+        }
+    }
 }
 
 /// The text of Windows for `error`. Other programs can add text of their own to

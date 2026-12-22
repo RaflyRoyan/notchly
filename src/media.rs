@@ -5,6 +5,7 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -21,7 +22,9 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, DataReader, IRandomAccessStream, InputStreamOptions};
-use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG};
+use windows::Win32::Foundation::{
+    E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG, WINCODEC_ERR_IMAGESIZEOUTOFRANGE,
+};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
@@ -133,7 +136,12 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Durati
                 log::failed("Menghubungi pemutar musik", error);
                 sleep(backoff.pause());
             }
-            result => return result,
+            result => {
+                if result.is_ok() {
+                    log::solved("Menghubungi pemutar musik");
+                }
+                return result;
+            }
         }
     }
 }
@@ -222,12 +230,14 @@ impl Followed {
         let changes = Arc::new(Changes::default());
         let (song, playback) = (changes.clone(), changes.clone());
         Self {
-            properties_changed: session
-                .MediaPropertiesChanged(&on_change(refresh, move || song.song()))
-                .ok(),
-            playback_changed: session
-                .PlaybackInfoChanged(&on_change(refresh, move || playback.playback()))
-                .ok(),
+            properties_changed: log::checked(
+                "Mengikuti pergantian lagu",
+                session.MediaPropertiesChanged(&on_change(refresh, move || song.song())),
+            ),
+            playback_changed: log::checked(
+                "Mengikuti status pemutar",
+                session.PlaybackInfoChanged(&on_change(refresh, move || playback.playback())),
+            ),
             session,
             changes,
             reader: SongReader::default(),
@@ -241,7 +251,7 @@ impl Followed {
                 request_song(&self.session)
             });
         // Read after the wait, so that it is up to date.
-        let playback = self.session.GetPlaybackInfo().ok();
+        let playback = log::checked("Membaca status pemutar", self.session.GetPlaybackInfo());
         let controls = playback.as_ref().and_then(|p| p.Controls().ok());
         let can = |enabled: fn(&Controls) -> Result<bool>| {
             controls
@@ -263,12 +273,26 @@ impl Followed {
 
     /// Does not wait for the player: its reaction arrives as a change.
     fn perform(&self, command: MediaCommand) {
-        let _ = match command {
+        let request = match command {
             MediaCommand::Prev => self.session.TrySkipPreviousAsync(),
             MediaCommand::Toggle => self.session.TryTogglePlayPauseAsync(),
             MediaCommand::Next => self.session.TrySkipNextAsync(),
         };
+        if let Err(error) = request.and_then(|request| request.when(log_command)) {
+            log_command(Err(error));
+        }
     }
+}
+
+/// Logs the answer of a player to a command: whether it was accepted. Runs on a
+/// thread of Windows.
+fn log_command(answer: Result<bool>) {
+    let answer = answer.map_err(io::Error::from).and_then(|accepted| {
+        accepted
+            .then_some(())
+            .ok_or_else(|| io::Error::other("ditolak pemutar"))
+    });
+    log::checked("Mengirim perintah musik", answer);
 }
 
 impl Drop for Followed {
@@ -358,9 +382,9 @@ impl SongReader {
                     if outdated() {
                         return false;
                     }
-                    match result {
-                        Ok((name, thumbnail)) => *stage = Stage::Thumbnail(name, thumbnail),
-                        Err(_) => self.reading = None,
+                    match log::checked("Meminta lagu", result) {
+                        Some((name, thumbnail)) => *stage = Stage::Thumbnail(name, thumbnail),
+                        None => self.reading = None,
                     }
                 }
                 Stage::Thumbnail(name, answer) => {
@@ -368,10 +392,15 @@ impl SongReader {
                     if outdated() {
                         return false;
                     }
-                    let thumbnail = result.as_ref().and_then(|r| r.as_deref().ok());
+                    let late = result.is_none();
+                    let thumbnail = result.and_then(|r| log::checked("Membaca sampul", r));
                     // Until the thumbnail arrives, the title shows without it.
-                    self.song = Some(Song::new(name.clone(), thumbnail, self.song.as_ref()));
-                    if result.is_none() {
+                    self.song = Some(Song::new(
+                        name.clone(),
+                        thumbnail.as_deref(),
+                        self.song.as_ref(),
+                    ));
+                    if late {
                         return true;
                     }
                     self.reading = None;
@@ -569,30 +598,29 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Cover> {
     if bytes.is_empty() {
         return None;
     }
+    log::checked("Membuka gambar sampul", try_decode(bytes))
+}
+
+fn try_decode(bytes: &[u8]) -> Result<Cover> {
     // SAFETY: `stream` reads `bytes` in place, and everything that uses it is
     // dropped before this function returns. The other pointers refer to locals.
     unsafe {
-        let factory = wic_factory().ok()?;
-        let stream = factory.CreateStream().ok()?;
-        stream.InitializeFromMemory(bytes).ok()?;
+        let factory = wic_factory()?;
+        let stream = factory.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
         let frame = factory
             .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
-            .and_then(|decoder| decoder.GetFrame(0))
-            .ok()?;
+            .and_then(|decoder| decoder.GetFrame(0))?;
         let (mut width, mut height) = (0, 0);
-        frame.GetSize(&mut width, &mut height).ok()?;
-        let (width, height) = fit(width, height)?;
+        frame.GetSize(&mut width, &mut height)?;
+        let (width, height) = fit(width, height).ok_or(WINCODEC_ERR_IMAGESIZEOUTOFRANGE)?;
         // Converted first: transparent pixels must not bleed into the others.
-        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame).ok()?;
-        let scaler = factory.CreateBitmapScaler().ok()?;
-        scaler
-            .Initialize(&source, width, height, WICBitmapInterpolationModeFant)
-            .ok()?;
+        let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppPBGRA, &frame)?;
+        let scaler = factory.CreateBitmapScaler()?;
+        scaler.Initialize(&source, width, height, WICBitmapInterpolationModeFant)?;
         let mut bgra = vec![0; (width * height * 4) as usize];
-        scaler
-            .CopyPixels(std::ptr::null(), width * 4, &mut bgra)
-            .ok()?;
-        Some(Cover {
+        scaler.CopyPixels(std::ptr::null(), width * 4, &mut bgra)?;
+        Ok(Cover {
             width,
             height,
             bgra,
@@ -988,5 +1016,90 @@ mod tests {
             assert_eq!(result.unwrap_err().code(), code);
             assert_eq!(attempts, 1);
         }
+    }
+
+    #[test]
+    fn song_errors_are_logged() {
+        let mut player = Player::new();
+        let refresh = player.refresh.clone();
+        let mut answer = |answer: fn() -> Answer<Found>| {
+            player.changes.song();
+            let timeout = Duration::from_secs(5);
+            player
+                .reader
+                .update(&player.changes, timeout, &refresh, answer);
+            log::recorded()
+        };
+        // The text of the player stays out.
+        let failed = answer(|| after(Duration::ZERO, Err(Error::new(E_FAIL, "Lagu rahasia"))));
+        assert_eq!(
+            failed,
+            ["Meminta lagu gagal: Unspecified error (0x80004005)"]
+        );
+        let failed = answer(|| {
+            let thumbnail = after(Duration::ZERO, Err(Error::new(E_FAIL, "Lagu rahasia")));
+            Box::pin(async { Ok((named("A"), thumbnail)) })
+        });
+        assert_eq!(
+            failed,
+            [
+                "Meminta lagu beres",
+                "Membaca sampul gagal: Unspecified error (0x80004005)"
+            ]
+        );
+        // No thumbnail is not an error.
+        let solved = answer(|| {
+            let thumbnail = after(Duration::ZERO, Ok(vec![]));
+            Box::pin(async { Ok((named("A"), thumbnail)) })
+        });
+        assert_eq!(solved, ["Meminta lagu beres", "Membaca sampul beres"]);
+    }
+
+    #[test]
+    fn damaged_covers_are_logged() {
+        init_com().unwrap();
+        assert_eq!(decode_cover(&[]), None);
+        assert!(log::recorded().is_empty());
+        assert_eq!(decode_cover(b"rusak"), None);
+        let logged = log::recorded();
+        assert_eq!(logged.len(), 1);
+        assert!(logged[0].starts_with("Membuka gambar sampul gagal: "));
+        let good = png(8, 8, [0, 0, 255, 255]);
+        assert!(decode_cover(&good).is_some());
+        assert_eq!(log::recorded(), ["Membuka gambar sampul beres"]);
+    }
+
+    #[test]
+    fn command_errors_are_logged() {
+        let log = |result| {
+            log_command(result);
+            log::recorded()
+        };
+        assert_eq!(log(Ok(true)), ["Mengirim perintah musik beres"]);
+        assert_eq!(
+            log(Ok(false)),
+            ["Mengirim perintah musik gagal: ditolak pemutar"]
+        );
+        let failed = ["Mengirim perintah musik gagal: Unspecified error (0x80004005)"];
+        assert_eq!(log(Err(Error::new(E_FAIL, "rahasia"))), failed);
+    }
+
+    #[test]
+    fn connecting_is_logged() {
+        let mut attempts = 0;
+        let attempt = || {
+            attempts += 1;
+            if attempts == 1 {
+                Err(Error::from_hresult(E_FAIL))
+            } else {
+                Ok(())
+            }
+        };
+        retry(attempt, |_| {}).unwrap();
+        let expected = [
+            "Menghubungi pemutar musik gagal: Unspecified error (0x80004005)",
+            "Menghubungi pemutar musik beres",
+        ];
+        assert_eq!(log::recorded(), expected);
     }
 }

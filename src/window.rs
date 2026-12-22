@@ -9,7 +9,9 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
 
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM};
+use windows::Win32::Foundation::{
+    GetLastError, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, SetLastError, WPARAM,
+};
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
     CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, HRGN, InvalidateRect,
@@ -188,9 +190,11 @@ impl Window {
                 dragging: false,
             })));
             queue(Input::Foreground);
-            // After the pill shows, because a busy Explorer can answer late.
             match Tray::new(hwnd) {
-                Ok(tray) => TRAY.with(|slot| drop(slot.set(tray))),
+                Ok(tray) => {
+                    TRAY.with(|slot| drop(slot.set(tray)));
+                    with_tray(Tray::add);
+                }
                 Err(error) => log::failed("Menyiapkan tray", error),
             }
             let sink = EventSink {
@@ -299,8 +303,12 @@ thread_local! {
     static TRAY: OnceCell<Tray> = const { OnceCell::new() };
 }
 
-/// Queues `input` and handles it now, or right after the one being handled.
+/// Queues `input` and handles it now, or right after the one being handled. Leaves
+/// the last error of the thread as it was, because the loop of the tray menu can be
+/// the caller, and `tray` reads its error afterwards.
 fn queue(input: Input) {
+    // SAFETY: no pointers.
+    let error = unsafe { GetLastError() };
     INPUTS.with_borrow_mut(|inputs| inputs.push_back(input));
     if let Some(mut ui) = UI.take() {
         while let Some(input) = INPUTS.with_borrow_mut(VecDeque::pop_front) {
@@ -308,6 +316,8 @@ fn queue(input: Input) {
         }
         UI.set(Some(ui));
     }
+    // SAFETY: no pointers.
+    unsafe { SetLastError(error) };
 }
 
 /// Runs the tray menu. `UI` stays available, so everything else goes on meanwhile.
