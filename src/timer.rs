@@ -160,6 +160,8 @@ mod tests {
         let mut t = Timer::new();
         t.toggle(m(0));
         t.toggle(m(10));
+        t.next_preset();
+        assert_eq!(t.preset(), Preset::Pomodoro);
         assert_eq!(t.remaining(m(90)), m(15));
         t.toggle(m(90));
         assert_eq!(t.remaining(m(95)), m(10));
