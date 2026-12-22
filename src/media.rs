@@ -5,7 +5,8 @@
 
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::pin::pin;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::task::{Context, Poll, Wake, Waker};
@@ -20,13 +21,14 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::{Buffer, DataReader, IRandomAccessStream, InputStreamOptions};
+use windows::Win32::Foundation::{E_NOINTERFACE, E_NOTIMPL, REGDB_E_CLASSNOTREG};
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_WICPixelFormat32bppPBGRA, IWICImagingFactory,
     WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
-use windows::core::{HSTRING, Interface, Result};
+use windows::core::{HRESULT, HSTRING, Interface, Result};
 
 use crate::state::{Cover, Event, MediaCommand, MediaInfo};
 use crate::window::EventSink;
@@ -36,12 +38,14 @@ const COVER_SIDE: u32 = 128;
 /// Larger thumbnails count as no cover, to bound the memory use.
 const MAX_THUMBNAIL: u64 = 8 << 20;
 const MAX_PIXELS: u64 = 4096 * 4096;
-/// How long one refresh may wait for the player. A later answer starts a new
-/// refresh, so this only has to be long enough for players that respond.
+/// How long the worker waits for one answer. Later answers are used when they
+/// arrive, so this only has to be long enough for players that respond.
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(1);
-/// Together with the time that Windows takes to fail, about two minutes.
-const CONNECT_RETRIES: u32 = 5;
-const CONNECT_PAUSE: Duration = Duration::from_secs(10);
+/// The pause between attempts to connect doubles from the first to the second.
+const CONNECT_PAUSE: Duration = Duration::from_secs(5);
+const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(60);
+/// Errors that mean that this Windows has no media sessions.
+const UNAVAILABLE: [HRESULT; 3] = [REGDB_E_CLASSNOTREG, E_NOINTERFACE, E_NOTIMPL];
 
 #[derive(Debug, PartialEq)]
 pub enum Msg {
@@ -81,6 +85,8 @@ pub fn start(sink: EventSink) -> MediaHandle {
 fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
     init_com()?;
     let manager = connect(&refresh)?;
+    // Clicks from before this point come in the same batch, without a session to
+    // act on.
     let _ = refresh.send(Msg::Refresh);
 
     let mut current: Option<Followed> = None;
@@ -99,27 +105,32 @@ fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> R
                 let next = session.map(|session| Followed::new(session, &refresh));
                 release(std::mem::replace(&mut current, next));
             }
-            let waiter = Waiter::new(refresh.clone());
-            sink.send(Event::Media(current.as_mut().map(|f| f.read(&waiter))));
+            sink.send(Event::Media(current.as_mut().map(|f| f.read(&refresh))));
         }
     }
     Ok(())
 }
 
-/// Fails while any player hangs, so this tries again a few times.
+/// Windows refuses this while any player hangs, so it goes on until it works.
 fn connect(refresh: &Sender<Msg>) -> Result<Manager> {
-    let connect = || {
+    let attempt = || {
         let manager = Manager::RequestAsync()?.join()?;
-        manager.CurrentSessionChanged(&on_change(refresh))?;
+        manager.CurrentSessionChanged(&on_change(refresh, || {}))?;
         Ok(manager)
     };
-    for _ in 0..CONNECT_RETRIES {
-        if let Ok(manager) = connect() {
-            return Ok(manager);
+    retry(attempt, std::thread::sleep)
+}
+
+/// Repeats `attempt` until it succeeds or fails with one of `UNAVAILABLE`.
+fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Duration)) -> Result<T> {
+    let mut pause = CONNECT_PAUSE;
+    loop {
+        match attempt() {
+            Err(error) if !UNAVAILABLE.contains(&error.code()) => sleep(pause),
+            result => return result,
         }
-        std::thread::sleep(CONNECT_PAUSE);
+        pause = (pause * 2).min(CONNECT_PAUSE_MAX);
     }
-    connect()
 }
 
 /// Drops a session on a thread of its own: Windows can block the release of the
@@ -149,17 +160,46 @@ fn init_com() -> Result<()> {
     unsafe { RoInitialize(RO_INIT_MULTITHREADED) }
 }
 
-/// A handler that only asks for a refresh.
-fn on_change<S, A>(refresh: &Sender<Msg>) -> TypedEventHandler<S, A>
+/// A handler that calls `count` and asks for a refresh.
+fn on_change<S, A>(
+    refresh: &Sender<Msg>,
+    count: impl Fn() + Send + Sync + 'static,
+) -> TypedEventHandler<S, A>
 where
     S: windows::core::RuntimeType + 'static,
     A: windows::core::RuntimeType + 'static,
 {
     let refresh = refresh.clone();
     TypedEventHandler::new(move |_, _| {
+        count();
         let _ = refresh.send(Msg::Refresh);
         Ok(())
     })
+}
+
+/// Counts the changes that a session reported.
+#[derive(Default)]
+struct Changes {
+    song: AtomicU64,
+    playback: AtomicU64,
+}
+
+impl Changes {
+    fn song(&self) {
+        self.song.fetch_add(1, Ordering::SeqCst);
+    }
+
+    fn playback(&self) {
+        self.playback.fetch_add(1, Ordering::SeqCst);
+    }
+
+    /// Song changes and playback changes.
+    fn counts(&self) -> (u64, u64) {
+        (
+            self.song.load(Ordering::SeqCst),
+            self.playback.load(Ordering::SeqCst),
+        )
+    }
 }
 
 /// A session with its handlers, which are removed on drop.
@@ -167,30 +207,34 @@ struct Followed {
     session: Session,
     properties_changed: Option<i64>,
     playback_changed: Option<i64>,
-    /// The last song read.
-    song: Option<Song>,
+    changes: Arc<Changes>,
+    reader: SongReader,
 }
 
 impl Followed {
     /// Adds the handlers. The caller reads afterwards, so no change is missed.
     fn new(session: Session, refresh: &Sender<Msg>) -> Self {
+        let changes = Arc::new(Changes::default());
+        let (song, playback) = (changes.clone(), changes.clone());
         Self {
-            properties_changed: session.MediaPropertiesChanged(&on_change(refresh)).ok(),
-            playback_changed: session.PlaybackInfoChanged(&on_change(refresh)).ok(),
+            properties_changed: session
+                .MediaPropertiesChanged(&on_change(refresh, move || song.song()))
+                .ok(),
+            playback_changed: session
+                .PlaybackInfoChanged(&on_change(refresh, move || playback.playback()))
+                .ok(),
             session,
-            song: None,
+            changes,
+            reader: SongReader::default(),
         }
     }
 
     /// Reads the session. Whatever fails is left empty or disabled.
-    fn read(&mut self, waiter: &Waiter) -> MediaInfo {
-        // If the player does not answer, the last song stays: title and cover
-        // still belong together, and a late answer starts a new refresh.
-        if let Some(properties) = waiter.wait(self.session.TryGetMediaPropertiesAsync()) {
-            let thumbnail = read_thumbnail(&properties, waiter);
-            let name = Name::new(&properties);
-            self.song = Some(Song::new(name, thumbnail.as_deref(), self.song.as_ref()));
-        }
+    fn read(&mut self, refresh: &Sender<Msg>) -> MediaInfo {
+        self.reader
+            .update(&self.changes, PLAYER_TIMEOUT, refresh, || {
+                request_song(&self.session)
+            });
         // Read after the wait, so that it is up to date.
         let playback = self.session.GetPlaybackInfo().ok();
         let controls = playback.as_ref().and_then(|p| p.Controls().ok());
@@ -199,7 +243,7 @@ impl Followed {
                 .as_ref()
                 .is_some_and(|c| enabled(c).unwrap_or(false))
         };
-        let song = self.song.as_ref();
+        let song = self.reader.song.as_ref();
         MediaInfo {
             title: song.map(|s| s.name.title.clone()).unwrap_or_default(),
             artist: song.map(|s| s.name.artist.clone()).unwrap_or_default(),
@@ -233,8 +277,108 @@ impl Drop for Followed {
     }
 }
 
+/// Something the player still has to answer.
+type Answer<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+/// A song and its thumbnail, which is empty if the song has none.
+type Found = (Name, Answer<Vec<u8>>);
+
+/// Reads songs from players that may answer late. An answer that misses the
+/// deadline is kept: its arrival asks for a refresh, which then uses it.
+#[derive(Default)]
+struct SongReader {
+    /// The last song read. It stays until the next one arrives.
+    song: Option<Song>,
+    reading: Option<Reading>,
+    /// `Changes::counts` at the last update.
+    seen: Option<(u64, u64)>,
+}
+
+struct Reading {
+    stage: Stage,
+    deadline: Instant,
+}
+
+enum Stage {
+    Song(Answer<Found>),
+    Thumbnail(Name, Answer<Vec<u8>>),
+}
+
+impl SongReader {
+    /// Waits for at most `timeout`. Sends a request only after a change; a change
+    /// of playback alone leaves a request that is still open as it is.
+    fn update(
+        &mut self,
+        changes: &Changes,
+        timeout: Duration,
+        refresh: &Sender<Msg>,
+        mut request: impl FnMut() -> Answer<Found>,
+    ) {
+        let deadline = Instant::now() + timeout;
+        let mut start = match self.seen {
+            None => true,
+            Some(seen) => {
+                let now = changes.counts();
+                now.0 != seen.0 || (now.1 != seen.1 && self.reading.is_none())
+            }
+        };
+        loop {
+            // Counted before the request, so that a change in between is not lost.
+            let seen = changes.counts();
+            if start {
+                self.reading = Some(Reading {
+                    stage: Stage::Song(request()),
+                    deadline,
+                });
+                self.seen = Some(seen);
+            } else if let Some(last) = &mut self.seen {
+                last.1 = seen.1;
+            }
+            start = !self.advance(changes, refresh);
+            if !start {
+                return;
+            }
+        }
+    }
+
+    /// Takes the answers that arrive in time. `false` if the song changed since
+    /// the request, which makes its answer worthless.
+    fn advance(&mut self, changes: &Changes, refresh: &Sender<Msg>) -> bool {
+        while let Some(Reading { stage, deadline }) = &mut self.reading {
+            let outdated = || self.seen.is_none_or(|seen| seen.0 != changes.counts().0);
+            match stage {
+                Stage::Song(answer) => {
+                    let Some(result) = wait(answer, *deadline, refresh) else {
+                        return true;
+                    };
+                    if outdated() {
+                        return false;
+                    }
+                    match result {
+                        Ok((name, thumbnail)) => *stage = Stage::Thumbnail(name, thumbnail),
+                        Err(_) => self.reading = None,
+                    }
+                }
+                Stage::Thumbnail(name, answer) => {
+                    let result = wait(answer, *deadline, refresh);
+                    if outdated() {
+                        return false;
+                    }
+                    let thumbnail = result.as_ref().and_then(|r| r.as_deref().ok());
+                    // Until the thumbnail arrives, the title shows without it.
+                    self.song = Some(Song::new(name.clone(), thumbnail, self.song.as_ref()));
+                    if result.is_none() {
+                        return true;
+                    }
+                    self.reading = None;
+                }
+            }
+        }
+        true
+    }
+}
+
 /// What tells songs apart.
-#[derive(PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Name {
     title: String,
     artist: String,
@@ -266,7 +410,7 @@ struct Song {
 }
 
 impl Song {
-    /// `thumbnail` is empty if the song has none, and `None` if reading it failed.
+    /// `thumbnail` is empty if the song has none, and `None` if it is not known.
     /// Keeps the cover of `last` if it is the same one.
     fn new(name: Name, thumbnail: Option<&[u8]>, last: Option<&Song>) -> Self {
         let source = thumbnail.map(|bytes| {
@@ -293,73 +437,78 @@ impl Song {
     }
 }
 
-/// The result is as described at `Song::new`.
-fn read_thumbnail(properties: &Properties, waiter: &Waiter) -> Option<Vec<u8>> {
+// Only the requests are kept in an answer, not the objects they came from: most
+// of those may not move to another thread, and `release` needs that.
+
+fn request_song(session: &Session) -> Answer<Found> {
+    let request = session.TryGetMediaPropertiesAsync();
+    Box::pin(async move {
+        let properties = request?.await?;
+        Ok((Name::new(&properties), read_thumbnail(&properties)))
+    })
+}
+
+fn read_thumbnail(properties: &Properties) -> Answer<Vec<u8>> {
     // Fails if there is no thumbnail.
-    let Ok(thumbnail) = properties.Thumbnail() else {
-        return Some(vec![]);
-    };
-    let stream = waiter.wait(thumbnail.OpenReadAsync())?;
-    read_all(&stream.cast().ok()?, waiter)
+    let request = properties.Thumbnail().ok().map(|t| t.OpenReadAsync());
+    Box::pin(async move {
+        let Some(request) = request else {
+            return Ok(vec![]);
+        };
+        let bytes = read_all(&request?.await?.cast()?);
+        bytes.await
+    })
 }
 
 /// Reads a whole stream; one that is too large counts as empty.
-fn read_all(stream: &IRandomAccessStream, waiter: &Waiter) -> Option<Vec<u8>> {
-    let size = stream.Size().ok()?;
-    if size == 0 || size > MAX_THUMBNAIL {
-        return Some(vec![]);
-    }
-    let size = size as u32;
-    let buffer = Buffer::Create(size).ok()?;
-    let input = stream.GetInputStreamAt(0).ok()?;
-    let buffer = waiter.wait(input.ReadAsync(&buffer, size, InputStreamOptions::None))?;
-    let mut bytes = vec![0; buffer.Length().ok()? as usize];
-    DataReader::FromBuffer(&buffer)
-        .and_then(|reader| reader.ReadBytes(&mut bytes))
-        .ok()?;
-    Some(bytes)
+fn read_all(stream: &IRandomAccessStream) -> Answer<Vec<u8>> {
+    let start = || {
+        let size = stream.Size()?;
+        if size == 0 || size > MAX_THUMBNAIL {
+            return Ok(None);
+        }
+        let size = size as u32;
+        let input = stream.GetInputStreamAt(0)?;
+        input
+            .ReadAsync(&Buffer::Create(size)?, size, InputStreamOptions::None)
+            .map(Some)
+    };
+    let request = start();
+    Box::pin(async move {
+        let Some(request) = request? else {
+            return Ok(vec![]);
+        };
+        let buffer = request.await?;
+        let mut bytes = vec![0; buffer.Length()? as usize];
+        DataReader::FromBuffer(&buffer)?.ReadBytes(&mut bytes)?;
+        Ok(bytes)
+    })
 }
 
-/// Waits for the player, until a deadline shared by all waits of one refresh.
-struct Waiter {
-    deadline: Instant,
-    refresh: Sender<Msg>,
-}
-
-impl Waiter {
-    fn new(refresh: Sender<Msg>) -> Self {
-        Self {
-            deadline: Instant::now() + PLAYER_TIMEOUT,
-            refresh,
+/// Waits until `deadline`. `None` if there is no answer by then; when it arrives,
+/// it asks for a refresh, and waiting again returns it.
+fn wait<T>(answer: &mut Answer<T>, deadline: Instant, refresh: &Sender<Msg>) -> Option<Result<T>> {
+    let signal = Arc::new(Signal {
+        state: Mutex::new(State::Waiting),
+        changed: Condvar::new(),
+        refresh: refresh.clone(),
+    });
+    let waker = Waker::from(signal.clone());
+    loop {
+        if let Poll::Ready(result) = answer.as_mut().poll(&mut Context::from_waker(&waker)) {
+            return Some(result);
         }
-    }
-
-    /// `None` on failure and at the deadline. If the operation completes after
-    /// the deadline, it asks for a refresh.
-    fn wait<T>(&self, operation: Result<impl IntoFuture<Output = Result<T>>>) -> Option<T> {
-        let mut future = pin!(operation.ok()?.into_future());
-        let signal = Arc::new(Signal {
-            state: Mutex::new(State::Waiting),
-            changed: Condvar::new(),
-            refresh: self.refresh.clone(),
-        });
-        let waker = Waker::from(signal.clone());
-        loop {
-            if let Poll::Ready(result) = future.as_mut().poll(&mut Context::from_waker(&waker)) {
-                return result.ok();
-            }
-            let left = self.deadline.saturating_duration_since(Instant::now());
-            let state = signal.state.lock().unwrap_or_else(PoisonError::into_inner);
-            let (mut state, _) = signal
-                .changed
-                .wait_timeout_while(state, left, |state| *state == State::Waiting)
-                .unwrap_or_else(PoisonError::into_inner);
-            if *state == State::Waiting {
-                *state = State::GaveUp;
-                return None;
-            }
-            *state = State::Waiting;
+        let left = deadline.saturating_duration_since(Instant::now());
+        let state = signal.state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (mut state, _) = signal
+            .changed
+            .wait_timeout_while(state, left, |state| *state == State::Waiting)
+            .unwrap_or_else(PoisonError::into_inner);
+        if *state == State::Waiting {
+            *state = State::GaveUp;
+            return None;
         }
+        *state = State::Waiting;
     }
 }
 
@@ -448,18 +597,27 @@ pub fn decode_cover(bytes: &[u8]) -> Option<Cover> {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::future::{pending, poll_fn};
     use std::sync::mpsc::channel;
-    use std::task::Poll;
 
     use windows::Storage::Streams::InMemoryRandomAccessStream;
+    use windows::Win32::Foundation::{E_FAIL, RPC_E_CALL_CANCELED};
     use windows::Win32::Graphics::Imaging::{
         GUID_ContainerFormatPng, GUID_WICPixelFormat32bppBGRA, WICBitmapEncoderNoCache,
     };
     use windows::Win32::System::Com::IStream;
     use windows::Win32::System::WinRT::CreateStreamOverRandomAccessStream;
+    use windows::core::Error;
 
     use super::*;
+
+    /// Waits for something that does not depend on a player.
+    fn ready<T>(mut answer: Answer<T>) -> Result<T> {
+        let (tx, _rx) = channel();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        wait(&mut answer, deadline, &tx).expect("no answer")
+    }
 
     /// A one-colour PNG, made by WIC. The colour is straight BGRA.
     fn png(width: u32, height: u32, colour: [u8; 4]) -> Vec<u8> {
@@ -495,8 +653,7 @@ mod tests {
             frame.Commit().unwrap();
             encoder.Commit().unwrap();
         }
-        let (tx, _rx) = channel();
-        read_all(&memory.cast().unwrap(), &Waiter::new(tx)).unwrap()
+        ready(read_all(&memory.cast().unwrap())).unwrap()
     }
 
     #[test]
@@ -536,9 +693,7 @@ mod tests {
         init_com().unwrap();
         let memory = InMemoryRandomAccessStream::new().unwrap();
         memory.SetSize(MAX_THUMBNAIL + 1).unwrap();
-        let (tx, _rx) = channel();
-        let bytes = read_all(&memory.cast().unwrap(), &Waiter::new(tx));
-        assert_eq!(bytes, Some(vec![]));
+        assert_eq!(ready(read_all(&memory.cast().unwrap())).unwrap(), []);
     }
 
     #[test]
@@ -601,50 +756,232 @@ mod tests {
         assert_eq!(Song::new(named(" "), None, Some(&untitled)).cover, None);
     }
 
-    #[test]
-    fn late_result_asks_for_a_refresh() {
-        let (tx, rx) = channel();
-        let waiter = Waiter::new(tx.clone());
-        assert_eq!(waiter.wait(Ok(async { Ok(5) })), Some(5));
-
-        let mut waker = None;
-        let waiter = Waiter {
-            deadline: Instant::now() + Duration::from_millis(20),
-            refresh: tx,
-        };
-        let slow = poll_fn(|cx| {
-            waker = Some(cx.waker().clone());
-            Poll::<windows::core::Result<()>>::Pending
+    /// An answer that arrives after `delay`, from another thread.
+    fn after<T: Send + 'static>(delay: Duration, value: Result<T>) -> Answer<T> {
+        let slot = Arc::new(Mutex::new((None, None::<Waker>)));
+        let shared = slot.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(delay);
+            let waker = {
+                let mut slot = slot.lock().unwrap();
+                slot.0 = Some(value);
+                slot.1.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
         });
-        assert_eq!(waiter.wait(Ok(slow)), None);
-        assert!(rx.try_recv().is_err());
-        waker.unwrap().wake();
-        assert_eq!(rx.try_recv(), Ok(Msg::Refresh));
+        Box::pin(poll_fn(move |cx| {
+            let mut slot = shared.lock().unwrap();
+            match slot.0.take() {
+                Some(value) => Poll::Ready(value),
+                None => {
+                    slot.1 = Some(cx.waker().clone());
+                    Poll::Pending
+                }
+            }
+        }))
+    }
 
-        // The deadline covers all waits together.
-        assert_eq!(
-            waiter.wait(Ok(pending::<windows::core::Result<()>>())),
-            None
-        );
+    const LIMIT: Duration = Duration::from_millis(20);
+    const SLOW: Duration = Duration::from_millis(80);
+    /// Long enough to be sure that nothing more comes.
+    const QUIET: Duration = Duration::from_millis(400);
+
+    /// A player for `SongReader`, with the worker loop around it.
+    struct Player {
+        reader: SongReader,
+        changes: Changes,
+        refresh: Sender<Msg>,
+        messages: Receiver<Msg>,
+        requests: Cell<usize>,
+        /// Title and whether there is a cover, after each refresh.
+        shown: Vec<(String, bool)>,
+    }
+
+    impl Player {
+        fn new() -> Self {
+            init_com().unwrap();
+            let (refresh, messages) = channel();
+            Self {
+                reader: SongReader::default(),
+                changes: Changes::default(),
+                refresh,
+                messages,
+                requests: Cell::new(0),
+                shown: vec![],
+            }
+        }
+
+        /// One refresh; the player answers with `title` after `delay`, and with the
+        /// thumbnail after the same time again.
+        fn refresh(&mut self, title: &'static str, delay: Duration) {
+            self.reader.update(&self.changes, LIMIT, &self.refresh, || {
+                self.requests.set(self.requests.get() + 1);
+                let song = after(delay, Ok(()));
+                Box::pin(async move {
+                    song.await?;
+                    let cover = png(8, 8, [0, 0, 255, 255]);
+                    Ok((named(title), after(delay, Ok(cover))))
+                })
+            });
+            let song = self.reader.song.as_ref();
+            self.shown.push((
+                song.map(|s| s.name.title.clone()).unwrap_or_default(),
+                song.is_some_and(|s| s.cover.is_some()),
+            ));
+        }
+
+        /// Handles refreshes until none comes for a while.
+        fn settle(&mut self, title: &'static str, delay: Duration) {
+            while self.messages.recv_timeout(QUIET).is_ok() {
+                self.refresh(title, delay);
+            }
+        }
+
+        fn last(&self) -> (&str, bool) {
+            let (title, cover) = self.shown.last().unwrap();
+            (title, *cover)
+        }
     }
 
     #[test]
-    fn result_during_the_wait_is_used() {
-        let (tx, rx) = channel();
-        let mut polls = 0;
-        let op = poll_fn(|cx| {
-            polls += 1;
-            if polls == 2 {
-                return Poll::Ready(Ok(7));
-            }
-            let waker = cx.waker().clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(Duration::from_millis(20));
-                waker.wake();
+    fn late_answers_are_used_without_asking_again() {
+        let mut player = Player::new();
+        player.refresh("A", SLOW);
+        assert_eq!(player.last(), ("", false));
+        player.settle("A", SLOW);
+        assert_eq!(player.last(), ("A", true));
+        assert_eq!(player.requests.get(), 1);
+        // The title did not wait for the late thumbnail.
+        assert!(player.shown.contains(&("A".into(), false)));
+        // One refresh per late answer.
+        assert_eq!(player.shown.len(), 3);
+    }
+
+    #[test]
+    fn late_failure_is_not_repeated() {
+        let mut player = Player::new();
+        let fail = || -> Answer<Found> { after(SLOW, Err(Error::from_hresult(E_FAIL))) };
+        let mut requests = 0;
+        let mut refreshes = 0;
+        loop {
+            let refresh = player.refresh.clone();
+            player.reader.update(&player.changes, LIMIT, &refresh, || {
+                requests += 1;
+                fail()
             });
-            Poll::Pending
-        });
-        assert_eq!(Waiter::new(tx).wait(Ok(op)), Some(7));
+            refreshes += 1;
+            if player.messages.recv_timeout(QUIET).is_err() {
+                break;
+            }
+        }
+        assert_eq!((requests, refreshes), (1, 2));
+        // The next change tries again.
+        player.changes.playback();
+        player.refresh("A", Duration::ZERO);
+        assert_eq!(player.requests.get(), 1);
+        player.settle("A", Duration::ZERO);
+        assert_eq!(player.last(), ("A", true));
+    }
+
+    #[test]
+    fn outdated_answer_is_not_shown() {
+        let mut player = Player::new();
+        player.refresh("A", SLOW);
+        // The song changes while the answer is on its way.
+        player.changes.song();
+        player.refresh("B", SLOW);
+        player.settle("B", SLOW);
+        assert_eq!(player.last(), ("B", true));
+        assert_eq!(player.requests.get(), 2);
+        assert!(player.shown.iter().all(|(title, _)| title != "A"));
+    }
+
+    #[test]
+    fn change_during_the_wait_is_read_at_once() {
+        let mut player = Player::new();
+        let changes = Changes::default();
+        let refresh = player.refresh.clone();
+        let mut requests = 0;
+        player
+            .reader
+            .update(&changes, Duration::from_secs(5), &refresh, || {
+                requests += 1;
+                let title = if requests == 1 { "A" } else { "B" };
+                // As if the event came just after the player took the request.
+                if requests == 1 {
+                    changes.song();
+                }
+                Box::pin(async move { Ok((named(title), after(Duration::ZERO, Ok(vec![])))) })
+            });
+        assert_eq!(requests, 2);
+        assert_eq!(player.reader.song.unwrap().name.title, "B");
+    }
+
+    #[test]
+    fn play_and_pause_do_not_restart_a_slow_read() {
+        let mut player = Player::new();
+        player.refresh("A", SLOW);
+        for _ in 0..5 {
+            player.changes.playback();
+            player.refresh("A", SLOW);
+        }
+        player.settle("A", SLOW);
+        assert_eq!(player.last(), ("A", true));
+        assert_eq!(player.requests.get(), 1);
+    }
+
+    #[test]
+    fn expired_wait_does_not_block() {
+        let (tx, _rx) = channel();
+        let mut never: Answer<()> = Box::pin(pending());
+        let start = Instant::now();
+        assert!(wait(&mut never, start, &tx).is_none());
+        assert!(start.elapsed() < Duration::from_millis(500));
+    }
+
+    #[test]
+    fn answer_during_the_wait_is_used() {
+        let (tx, rx) = channel();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let result = wait(&mut after(LIMIT, Ok(7)), deadline, &tx);
+        assert_eq!(result.unwrap().unwrap(), 7);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn connecting_goes_on_with_growing_pauses() {
+        let mut pauses = vec![];
+        let mut attempts = 0;
+        let connected = retry(
+            || {
+                attempts += 1;
+                if attempts <= 7 {
+                    Err(Error::from_hresult(RPC_E_CALL_CANCELED))
+                } else {
+                    Ok(attempts)
+                }
+            },
+            |pause| pauses.push(pause.as_secs()),
+        );
+        assert_eq!(connected.unwrap(), 8);
+        assert_eq!(pauses, [5, 10, 20, 40, 60, 60, 60]);
+    }
+
+    #[test]
+    fn connecting_stops_if_the_api_is_missing() {
+        for code in UNAVAILABLE {
+            let mut attempts = 0;
+            let result = retry(
+                || -> Result<()> {
+                    attempts += 1;
+                    Err(Error::from_hresult(code))
+                },
+                |_| panic!("no pause expected"),
+            );
+            assert_eq!(result.unwrap_err().code(), code);
+            assert_eq!(attempts, 1);
+        }
     }
 }
