@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 
+use notchly::window::Window;
+
 fn main() -> windows::core::Result<()> {
-    notchly::window::run()
+    Window::open()?.run()
 }

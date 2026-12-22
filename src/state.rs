@@ -129,6 +129,11 @@ impl App {
         !self.fullscreen && !self.hidden
     }
 
+    /// Time left while the timer runs.
+    pub fn timer_left(&self, now: Duration) -> Option<Duration> {
+        (self.timer.status() == Status::Running).then(|| self.timer.remaining(now))
+    }
+
     pub fn scene(&self, now: Duration, hour: u32, minute: u32) -> Scene {
         let media = self.media.as_ref();
         let title = match media {
@@ -311,12 +316,39 @@ mod tests {
     #[test]
     fn disabled_button_ignored() {
         let mut app = App::new(true);
-        let media = MediaInfo {
-            can_next: false,
-            ..song()
-        };
-        app.apply(Event::Media(Some(media)), m(0));
-        assert_eq!(app.apply(Event::Click(Hit::Next), m(0)), vec![]);
+        let buttons = [
+            (Hit::Prev, MediaCommand::Prev),
+            (Hit::PlayPause, MediaCommand::Toggle),
+            (Hit::Next, MediaCommand::Next),
+        ];
+        for (disabled, _) in &buttons {
+            let media = MediaInfo {
+                can_prev: *disabled != Hit::Prev,
+                can_toggle: *disabled != Hit::PlayPause,
+                can_next: *disabled != Hit::Next,
+                ..song()
+            };
+            app.apply(Event::Media(Some(media)), m(0));
+            for (hit, command) in &buttons {
+                let expected = if hit == disabled {
+                    vec![]
+                } else {
+                    vec![Effect::Media(command.clone())]
+                };
+                assert_eq!(app.apply(Event::Click(*hit), m(0)), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn timer_left_only_while_running() {
+        let mut app = App::new(true);
+        assert_eq!(app.timer_left(m(0)), None);
+        app.apply(Event::Click(Hit::TimerToggle), m(0));
+        assert_eq!(app.timer_left(m(1)), Some(m(24)));
+        assert_eq!(app.timer_left(m(99)), Some(m(0)));
+        app.apply(Event::Click(Hit::TimerToggle), m(1));
+        assert_eq!(app.timer_left(m(1)), None);
     }
 
     #[test]

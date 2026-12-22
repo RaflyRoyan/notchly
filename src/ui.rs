@@ -37,6 +37,20 @@ pub const TIMER_LABEL: Rect = Rect::new(208.0, 108.0, 120.0, 28.0);
 pub const TIMER_TOGGLE: Rect = Rect::new(336.0, 108.0, 28.0, 28.0);
 pub const TIMER_RESET: Rect = Rect::new(372.0, 108.0, 28.0, 28.0);
 
+/// Distance from each end of `SLIDER` to the end of its track.
+pub const SLIDER_INSET: f32 = 6.0;
+
+/// Size of the pill while it opens or closes.
+pub fn pill_size(progress: f32) -> (f32, f32) {
+    let mix = |from: f32, to: f32| from + (to - from) * progress;
+    (mix(COLLAPSED.0, EXPANDED.0), mix(COLLAPSED.1, EXPANDED.1))
+}
+
+/// Radius of the bottom corners while the pill opens or closes.
+pub fn corner_radius(progress: f32) -> f32 {
+    14.0 + 6.0 * progress
+}
+
 /// Converts DIP to physical pixels.
 pub(crate) fn to_px(dip: f32, dpi: u32) -> i32 {
     (dip * dpi as f32 / 96.0).round() as i32
@@ -71,8 +85,10 @@ pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
 }
 
 /// Volume for a pointer at `x`, also when it is dragged past the slider ends.
+/// The inset lets a click inside the slider reach exactly 0 and 1.
 pub fn slider_value(x: f32) -> f32 {
-    ((x - SLIDER.x) / SLIDER.w).clamp(0.0, 1.0)
+    let track = SLIDER.w - 2.0 * SLIDER_INSET;
+    ((x - SLIDER.x - SLIDER_INSET) / track).clamp(0.0, 1.0)
 }
 
 pub fn format_clock(hour: u32, minute: u32, h24: bool) -> String {
@@ -170,6 +186,9 @@ impl Reveal {
         1.0 - left * left
     }
 
+    /// Pass the same `now` as to the `progress` call that was drawn. With a later
+    /// one the animation can end in between, and its last frame stays undrawn.
+    /// Without animation there is never a `Frame`, so redraw after any input.
     pub fn next_wake(&mut self, now: Duration) -> Wake {
         self.settle(now);
         let target = if self.open { 1.0 } else { 0.0 };
@@ -249,6 +268,24 @@ mod tests {
     }
 
     #[test]
+    fn slider_ends_are_clickable() {
+        let y = SLIDER.y + 1.0;
+        let last = SLIDER.x + SLIDER.w - 1.0;
+        assert_eq!(hit_test(SLIDER.x, y), Some(Hit::Volume(0.0)));
+        assert_eq!(hit_test(last, y), Some(Hit::Volume(1.0)));
+        assert_eq!(slider_value(114.0), 0.5);
+        let (low, high) = (slider_value(60.0), slider_value(168.0));
+        assert!(low > 0.0 && (low + high - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pill_grows_between_both_sizes() {
+        assert_eq!(pill_size(0.0), COLLAPSED);
+        assert_eq!(pill_size(0.5), (310.0, 91.0));
+        assert_eq!(pill_size(1.0), EXPANDED);
+    }
+
+    #[test]
     fn each_control_has_its_own_hit() {
         for (rect, hit) in [
             (PREV, Hit::Prev),
@@ -310,6 +347,7 @@ mod tests {
         r.leave(ms(20));
         assert_eq!(r.progress(ms(5000)), 1.0);
         r.hold(false, ms(5000));
+        assert_eq!(r.progress(ms(5299)), 1.0);
         assert_eq!(r.progress(ms(5300)), 0.0);
     }
 

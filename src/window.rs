@@ -1,103 +1,278 @@
-//! The pill window and its message loop.
+//! The pill window: message loop, mouse, position and wake-ups.
+//!
+//! Window procedures are re-entered: calls such as `SetWindowPos` send messages
+//! before they return. So every message only queues an `Input`, and `pump` hands
+//! the inputs one by one to `Ui`, which it takes out of `UI` meanwhile.
+
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::Duration;
 
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ValidateRect,
+    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, HRGN, InvalidateRect,
+    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn,
+    ValidateRect,
 };
+use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::WindowsProgramming::QueryInterruptTime;
+use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
+use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
     SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GetMessageW, IDC_ARROW, LoadCursorW,
-    MA_NOACTIVATE, MSG, PostQuitMessage, RegisterClassExW, SW_SHOWNOACTIVATE, ShowWindow,
-    WM_DESTROY, WM_MOUSEACTIVATE, WM_PAINT, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
-use windows::core::{Error, Result, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
+    GetCursorPos, GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
+    OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW,
+    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
+    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
+    WM_POWERBROADCAST, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+};
+use windows::core::{BOOL, Error, Result, w};
 
+use crate::fullscreen::Watcher;
+pub use crate::fullscreen::is_fullscreen;
 use crate::render::Renderer;
-use crate::ui::to_px;
+use crate::state::{App, Effect, Event};
+use crate::ui::{self, Hit, Reveal, Wake, to_px};
 
-const PILL_WIDTH: f32 = 200.0;
-const PILL_HEIGHT: f32 = 32.0;
+const WM_EVENTS: u32 = WM_APP + 1;
+const TIMER_ID: usize = 1;
+/// How long the pill stays open after a timer finishes.
+const FINISHED_OPEN: Duration = Duration::from_secs(5);
+/// The event for a new foreground window can come before Windows reports that
+/// window, with no event after it. By this time the change is complete.
+const FOREGROUND_SETTLED: Duration = Duration::from_millis(300);
 
-/// Window rectangle of the pill: centred on the top edge of `monitor`.
-fn pill_rect(monitor: RECT, dpi: u32) -> RECT {
-    let width = to_px(PILL_WIDTH, dpi);
+/// Window rectangle for `size` in DIP: centred on the top edge of `monitor`.
+pub fn pill_rect(monitor: RECT, dpi: u32, size: (f32, f32)) -> RECT {
+    let width = to_px(size.0, dpi);
     let left = monitor.left + (monitor.right - monitor.left - width) / 2;
     RECT {
         left,
         top: monitor.top,
         right: left + width,
-        bottom: monitor.top + to_px(PILL_HEIGHT, dpi),
+        bottom: monitor.top + to_px(size.1, dpi),
     }
 }
 
-/// Creates the pill window and runs the message loop until the window closes.
-/// Renders in software (WARP) to stay within the RAM limit; `--hardware` on the
-/// command line uses the GPU. See `docs/measurements.md`.
-pub fn run() -> Result<()> {
-    let warp = !std::env::args_os().any(|arg| arg == "--hardware");
+/// The window area without the transparent bottom corners, so that they do not
+/// take clicks. Its curve runs just outside the drawn one, to keep the smooth edge.
+/// All sizes are in pixels.
+unsafe fn pill_region(width: i32, height: i32, radius: f32) -> HRGN {
+    // GDI rounds inwards, so the rectangle is one pixel larger on each side.
+    let diameter = (radius * 2.0).round() as i32;
+    // The right and bottom coordinates are exclusive.
+    // SAFETY: no pointers; the caller owns the region.
+    unsafe { CreateRoundRectRgn(-1, -diameter, width + 2, height + 2, diameter, diameter) }
+}
 
-    // SAFETY: plain Win32 calls on the UI thread; every pointer passed refers to
-    // a local that outlives the call.
-    unsafe {
-        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+/// Sends events to the UI thread from anywhere.
+#[derive(Clone)]
+pub struct EventSink {
+    events: Sender<Event>,
+    hwnd: isize,
+}
 
-        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-        let mut info = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        GetMonitorInfoW(monitor, &mut info).ok()?;
-        let (mut dpi, mut dpi_y) = (96, 96);
-        GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
-        let rect = pill_rect(info.rcMonitor, dpi);
-
-        let instance = GetModuleHandleW(None)?;
-        let class = WNDCLASSEXW {
-            cbSize: size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(wnd_proc),
-            hInstance: instance.into(),
-            hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("NotchlyPill"),
-            ..Default::default()
-        };
-        if RegisterClassExW(&class) == 0 {
-            return Err(Error::from_thread());
+impl EventSink {
+    pub fn send(&self, event: Event) {
+        if self.events.send(event).is_ok() {
+            // SAFETY: posting to a window that is gone only fails.
+            let _ = unsafe {
+                PostMessageW(Some(HWND(self.hwnd as _)), WM_EVENTS, WPARAM(0), LPARAM(0))
+            };
         }
-        let hwnd = CreateWindowExW(
-            WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-            class.lpszClassName,
-            w!("Notchly"),
-            WS_POPUP,
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-            None,
-            None,
-            Some(instance.into()),
-            None,
-        )?;
+    }
+}
 
-        // Held until the loop ends: dropping it removes the composition tree.
-        let mut renderer = Renderer::new(hwnd, dpi, warp)?;
-        renderer.draw_pill()?;
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+/// The open pill window.
+pub struct Window {
+    sink: EventSink,
+}
 
+impl Window {
+    /// Creates and shows the pill. Renders in software (WARP) to stay within the
+    /// RAM limit; `--hardware` on the command line uses the GPU. See
+    /// `docs/measurements.md`.
+    pub fn open() -> Result<Window> {
+        let warp = !std::env::args_os().any(|arg| arg == "--hardware");
+
+        // SAFETY: plain Win32 calls on the UI thread; every pointer passed refers
+        // to a local that outlives the call.
+        unsafe {
+            SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
+
+            let screen = Screen::primary()?;
+            let instance = GetModuleHandleW(None)?;
+            let class = WNDCLASSEXW {
+                cbSize: size_of::<WNDCLASSEXW>() as u32,
+                lpfnWndProc: Some(wnd_proc),
+                hInstance: instance.into(),
+                hCursor: LoadCursorW(None, IDC_ARROW)?,
+                lpszClassName: w!("NotchlyPill"),
+                ..Default::default()
+            };
+            if RegisterClassExW(&class) == 0 {
+                return Err(Error::from_thread());
+            }
+            // `Ui::update` gives it its size and shows it.
+            let hwnd = CreateWindowExW(
+                WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                class.lpszClassName,
+                w!("Notchly"),
+                WS_POPUP,
+                screen.area.left,
+                screen.area.top,
+                0,
+                0,
+                None,
+                None,
+                Some(instance.into()),
+                None,
+            )?;
+
+            let mut animate = BOOL(1);
+            let _ = SystemParametersInfoW(
+                SPI_GETCLIENTAREAANIMATION,
+                0,
+                Some((&raw mut animate).cast()),
+                Default::default(),
+            );
+            let (events, receiver) = channel();
+            UI.set(Some(Box::new(Ui {
+                hwnd,
+                warp,
+                renderer: Some(Renderer::new(hwnd, screen.dpi, warp)?),
+                screen,
+                watcher: Watcher::new(Some(on_win_event)),
+                recheck: None,
+                events: receiver,
+                app: App::new(true),
+                reveal: Reveal::new(animate.as_bool()),
+                shown: false,
+                size: None,
+                minute: (0, 0),
+                drawn: 0.0,
+                dirty: true,
+                pointer: None,
+                tracking: false,
+                pressed: None,
+                dragging: false,
+            })));
+            queue(Input::Foreground);
+            let sink = EventSink {
+                events,
+                hwnd: hwnd.0 as isize,
+            };
+            Ok(Window { sink })
+        }
+    }
+
+    pub fn event_sink(&self) -> EventSink {
+        self.sink.clone()
+    }
+
+    /// Runs the message loop until the window closes.
+    pub fn run(self) -> Result<()> {
         let mut msg = MSG::default();
-        loop {
-            match GetMessageW(&mut msg, None, 0, 0).0 {
-                0 => return Ok(()),
-                -1 => return Err(Error::from_thread()),
-                _ => {
-                    DispatchMessageW(&msg);
+        let result = loop {
+            // SAFETY: `msg` outlives both calls.
+            unsafe {
+                match GetMessageW(&mut msg, None, 0, 0).0 {
+                    0 => break Ok(()),
+                    -1 => break Err(Error::from_thread()),
+                    _ => {
+                        DispatchMessageW(&msg);
+                    }
                 }
             }
+        };
+        // Release hooks and graphics here rather than during thread exit.
+        drop(UI.take());
+        result
+    }
+}
+
+/// The primary monitor.
+struct Screen {
+    monitor: HMONITOR,
+    area: RECT,
+    dpi: u32,
+}
+
+impl Screen {
+    fn primary() -> Result<Screen> {
+        // SAFETY: every pointer passed refers to a local that outlives the call.
+        unsafe {
+            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+            let mut info = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            GetMonitorInfoW(monitor, &mut info).ok()?;
+            let (mut dpi, mut dpi_y) = (96, 96);
+            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
+            Ok(Screen {
+                monitor,
+                area: info.rcMonitor,
+                dpi,
+            })
         }
+    }
+}
+
+/// Time since boot, including sleep. The only source of `now`.
+fn clock() -> Duration {
+    // SAFETY: no arguments. The unit is 100 ns.
+    let ticks = unsafe { QueryInterruptTime() };
+    Duration::from_micros(ticks / 10)
+}
+
+enum Input {
+    Paint,
+    Timer,
+    Resumed,
+    TimeChanged,
+    Events,
+    /// Another window became the foreground window.
+    Foreground,
+    /// A window moved, appeared or went away.
+    WindowChanged(HWND),
+    ScreenChanged,
+    Dpi(u32),
+    /// Client coordinates in pixels.
+    MouseMove(i32, i32),
+    MouseDown(i32, i32),
+    MouseUp(i32, i32),
+    MouseLeave,
+    CaptureLost,
+}
+
+thread_local! {
+    static INPUTS: RefCell<VecDeque<Input>> = const { RefCell::new(VecDeque::new()) };
+    /// Empty while an input is being handled.
+    static UI: Cell<Option<Box<Ui>>> = const { Cell::new(None) };
+}
+
+/// Queues `input` and handles it now, or right after the one being handled.
+fn queue(input: Input) {
+    INPUTS.with_borrow_mut(|inputs| inputs.push_back(input));
+    if let Some(mut ui) = UI.take() {
+        while let Some(input) = INPUTS.with_borrow_mut(VecDeque::pop_front) {
+            ui.handle(input);
+        }
+        UI.set(Some(ui));
     }
 }
 
@@ -107,26 +282,463 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: called by the system with a valid window handle.
-    unsafe {
-        match msg {
-            WM_MOUSEACTIVATE => LRESULT(MA_NOACTIVATE as isize),
-            // The swap chain keeps its content; there is nothing to repaint.
-            WM_PAINT => {
-                let _ = ValidateRect(Some(hwnd), None);
-                LRESULT(0)
-            }
-            WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
-            }
-            _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    let x = lparam.0 as i16 as i32;
+    let y = (lparam.0 >> 16) as i16 as i32;
+    let input = match msg {
+        WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
+        WM_PAINT => {
+            // SAFETY: called by the system with a valid window handle.
+            let _ = unsafe { ValidateRect(Some(hwnd), None) };
+            Input::Paint
         }
+        WM_TIMER => Input::Timer,
+        WM_EVENTS => Input::Events,
+        WM_MOUSEMOVE => Input::MouseMove(x, y),
+        WM_LBUTTONDOWN => Input::MouseDown(x, y),
+        WM_LBUTTONUP => Input::MouseUp(x, y),
+        WM_MOUSELEAVE => Input::MouseLeave,
+        WM_CAPTURECHANGED => Input::CaptureLost,
+        WM_DPICHANGED => Input::Dpi(wparam.0 as u32 & 0xFFFF),
+        WM_DISPLAYCHANGE => Input::ScreenChanged,
+        WM_TIMECHANGE => Input::TimeChanged,
+        WM_POWERBROADCAST => {
+            if wparam.0 as u32 == PBT_APMRESUMEAUTOMATIC {
+                queue(Input::Resumed);
+            }
+            return LRESULT(1);
+        }
+        WM_DESTROY => {
+            // SAFETY: no pointers.
+            unsafe { PostQuitMessage(0) };
+            return LRESULT(0);
+        }
+        // SAFETY: called by the system with a valid window handle.
+        _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    };
+    queue(input);
+    LRESULT(0)
+}
+
+/// Receives the events that `Watcher` asked for.
+unsafe extern "system" fn on_win_event(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    hwnd: HWND,
+    object: i32,
+    child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND {
+        queue(Input::Foreground);
+    } else if object == OBJID_WINDOW.0 && child == CHILDID_SELF as i32 {
+        queue(Input::WindowChanged(hwnd));
+    }
+}
+
+/// Everything the UI thread owns.
+struct Ui {
+    hwnd: HWND,
+    warp: bool,
+    screen: Screen,
+    /// `None` after a failure; the next frame tries again.
+    renderer: Option<Renderer>,
+    watcher: Watcher,
+    /// When to look at the foreground window once more.
+    recheck: Option<Duration>,
+    events: Receiver<Event>,
+    app: App,
+    reveal: Reveal,
+    shown: bool,
+    /// Current window size in DIP; `None` if it has to be set again.
+    size: Option<(f32, f32)>,
+    /// Hour and minute at the last update.
+    minute: (u16, u16),
+    /// Progress of the last frame.
+    drawn: f32,
+    /// The content changed since the last frame.
+    dirty: bool,
+    /// Pointer in DIP, from the middle of the top edge, which stays in place when
+    /// the window changes size.
+    pointer: Option<(f32, f32)>,
+    /// A `WM_MOUSELEAVE` is due.
+    tracking: bool,
+    /// Button under the last mouse press.
+    pressed: Option<Hit>,
+    /// The volume slider is being dragged, with the mouse captured.
+    dragging: bool,
+}
+
+impl Ui {
+    fn handle(&mut self, input: Input) {
+        if let Input::WindowChanged(window) = input
+            && !self.watcher.is_watched(window)
+        {
+            return;
+        }
+        let now = clock();
+        let paint = matches!(input, Input::Paint);
+        match input {
+            // The pill may have grown under a resting pointer.
+            Input::Paint => self.hover(now),
+            Input::Timer | Input::Resumed => {
+                self.apply(Event::Tick, now);
+                if self.recheck.is_some_and(|at| at <= now) {
+                    self.recheck = None;
+                    self.check_fullscreen(now);
+                }
+            }
+            Input::TimeChanged => self.dirty = true,
+            Input::Events => {
+                while let Ok(event) = self.events.try_recv() {
+                    self.apply(event, now);
+                }
+            }
+            Input::Foreground => {
+                self.check_fullscreen(now);
+                self.recheck = Some(now + FOREGROUND_SETTLED);
+            }
+            Input::WindowChanged(_) => self.check_fullscreen(now),
+            Input::ScreenChanged => {
+                if let Ok(screen) = Screen::primary() {
+                    self.set_dpi(screen.dpi);
+                    self.screen = screen;
+                }
+                self.check_fullscreen(now);
+            }
+            Input::Dpi(dpi) => self.set_dpi(dpi),
+            Input::MouseMove(x, y) => {
+                self.point_at(x, y, now);
+                if self.dragging {
+                    self.drag(now);
+                }
+            }
+            Input::MouseDown(x, y) => {
+                self.point_at(x, y, now);
+                self.pressed = self.control(now);
+                if matches!(self.pressed, Some(Hit::Volume(_))) {
+                    self.pressed = None;
+                    self.dragging = true;
+                    self.reveal.hold(true, now);
+                    // SAFETY: the window belongs to this thread.
+                    unsafe { SetCapture(self.hwnd) };
+                    self.drag(now);
+                }
+            }
+            Input::MouseUp(x, y) => {
+                self.point_at(x, y, now);
+                if self.dragging {
+                    self.drag(now);
+                    // SAFETY: no arguments.
+                    let _ = unsafe { ReleaseCapture() };
+                    self.end_drag(now);
+                } else if let Some(hit) = self.pressed.take()
+                    && self.control(now) == Some(hit)
+                {
+                    self.apply(Event::Click(hit), now);
+                }
+            }
+            Input::MouseLeave => {
+                self.tracking = false;
+                // During a drag the captured mouse still reports its position.
+                if !self.dragging {
+                    self.pointer = None;
+                    self.pressed = None;
+                    self.hover(now);
+                }
+            }
+            Input::CaptureLost => {
+                if self.dragging {
+                    self.pointer = self.find_pointer();
+                    self.hover(now);
+                    self.end_drag(now);
+                }
+            }
+        }
+        self.update(now, paint);
+    }
+
+    fn apply(&mut self, event: Event, now: Duration) {
+        for effect in self.app.apply(event, now) {
+            self.perform(effect, now);
+        }
+    }
+
+    /// Carries out what `App` asks for.
+    fn perform(&mut self, effect: Effect, now: Duration) {
+        match effect {
+            Effect::Redraw => self.dirty = true,
+            // `update` follows `App::visible`.
+            Effect::Visibility => {}
+            Effect::TimerFinished => {
+                // SAFETY: the alias is a static string.
+                let _ =
+                    unsafe { PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC) };
+                if self.app.visible() {
+                    self.reveal.open_for(now, FINISHED_OPEN);
+                }
+            }
+            // Media and volume are not connected yet.
+            Effect::Media(_) | Effect::SetVolume(_) | Effect::SetMute(_) | Effect::RebindVolume => {
+            }
+        }
+    }
+
+    /// Brings the window in line with the state, and plans the next wake-up. Runs
+    /// after every input.
+    fn update(&mut self, now: Duration, paint: bool) {
+        // SAFETY: no arguments.
+        let time = unsafe { GetLocalTime() };
+        if self.minute != (time.wHour, time.wMinute) {
+            self.minute = (time.wHour, time.wMinute);
+            self.dirty = true;
+        }
+        if !self.app.visible() {
+            if self.shown {
+                self.hide(now);
+            }
+            // Only the end of a timer and the fullscreen check matter now.
+            let next = [self.app.timer_left(now), self.recheck_in(now)];
+            self.wake_in(next.into_iter().flatten().min());
+            return;
+        }
+
+        let progress = self.reveal.progress(now);
+        let wake = self.reveal.next_wake(now);
+        let size = if progress > 0.0 || wake == Wake::Frame {
+            ui::EXPANDED
+        } else {
+            ui::COLLAPSED
+        };
+        let resized = self.size != Some(size);
+        if resized {
+            self.place(size);
+        }
+        if paint || resized || !self.shown {
+            self.draw(progress, size.0, now);
+        }
+        if !self.shown {
+            self.shown = true;
+            // SAFETY: the window belongs to this thread.
+            let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
+        }
+        // Each frame asks for the next one. `Present` waits for the display, and
+        // `WM_PAINT` lets input go first.
+        if self.dirty || wake == Wake::Frame || progress != self.drawn {
+            // SAFETY: the window belongs to this thread.
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+
+        let into_minute = u64::from(time.wSecond) * 1000 + u64::from(time.wMilliseconds);
+        let mut next = Duration::from_millis(60_000_u64.saturating_sub(into_minute));
+        if let Wake::At(at) = wake {
+            next = next.min(at.saturating_sub(now));
+        }
+        if let Some(left) = self.app.timer_left(now) {
+            // The label changes at whole seconds.
+            let part = Duration::from_nanos(left.subsec_nanos().into());
+            next = next.min(if part.is_zero() {
+                Duration::from_secs(1).min(left)
+            } else {
+                part
+            });
+        }
+        if let Some(recheck) = self.recheck_in(now) {
+            next = next.min(recheck);
+        }
+        self.wake_in(Some(next));
+    }
+
+    fn recheck_in(&self, now: Duration) -> Option<Duration> {
+        self.recheck.map(|at| at.saturating_sub(now))
+    }
+
+    /// Sets the one-shot timer; each update replaces it. Windows waits for at
+    /// least 10 ms, so an overdue time cannot cause a busy loop.
+    fn wake_in(&self, delay: Option<Duration>) {
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            match delay {
+                Some(delay) => {
+                    // Rounded up, to not wake just before the time.
+                    let ms = (delay.as_millis() + 1).min(i32::MAX as u128) as u32;
+                    SetTimer(Some(self.hwnd), TIMER_ID, ms, None);
+                }
+                None => {
+                    let _ = KillTimer(Some(self.hwnd), TIMER_ID);
+                }
+            }
+        }
+    }
+
+    fn draw(&mut self, progress: f32, width: f32, now: Duration) {
+        let (hour, minute) = self.minute;
+        let scene = self.app.scene(now, hour.into(), minute.into());
+        // Drawing fails when the graphics device is lost (`DXGI_ERROR_DEVICE_REMOVED`,
+        // `DXGI_ERROR_DEVICE_RESET`, `D2DERR_RECREATE_TARGET`). Any failure gets
+        // one new renderer right away, then one per frame.
+        for _ in 0..2 {
+            if self.renderer.is_none() {
+                self.renderer = Renderer::new(self.hwnd, self.screen.dpi, self.warp).ok();
+            }
+            let Some(renderer) = &mut self.renderer else {
+                break;
+            };
+            if renderer.draw(&scene, progress, width).is_ok() {
+                break;
+            }
+            self.renderer = None;
+        }
+        self.drawn = progress;
+        self.dirty = false;
+    }
+
+    fn place(&mut self, size: (f32, f32)) {
+        self.size = Some(size);
+        let dpi = self.screen.dpi;
+        let rect = pill_rect(self.screen.area, dpi, size);
+        let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
+        let progress = if size == ui::EXPANDED { 1.0 } else { 0.0 };
+        let radius = ui::corner_radius(progress) * dpi as f32 / 96.0;
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            // Just after a composed frame, the resize and the shifted content of the
+            // following `draw` appear together in the next one.
+            if self.shown {
+                let _ = DwmFlush();
+            }
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(HWND_TOPMOST),
+                rect.left,
+                rect.top,
+                width,
+                height,
+                SWP_NOACTIVATE,
+            );
+            let region = pill_region(width, height, radius);
+            // The window owns the region from here on, unless the call fails.
+            if SetWindowRgn(self.hwnd, Some(region), false) == 0 {
+                let _ = DeleteObject(region.into());
+            }
+        }
+    }
+
+    fn hide(&mut self, now: Duration) {
+        self.shown = false;
+        self.pointer = None;
+        self.pressed = None;
+        self.hover(now);
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            if self.dragging {
+                let _ = ReleaseCapture();
+                self.end_drag(now);
+            }
+            let _ = ShowWindow(self.hwnd, SW_HIDE);
+        }
+    }
+
+    fn set_dpi(&mut self, dpi: u32) {
+        if dpi != self.screen.dpi || self.renderer.is_none() {
+            self.screen.dpi = dpi;
+            // The buffers have a fixed size and scale.
+            self.renderer = None;
+        }
+        self.size = None;
+    }
+
+    fn check_fullscreen(&mut self, now: Duration) {
+        let fullscreen = self.watcher.check(self.screen.monitor, self.screen.area);
+        self.apply(Event::Fullscreen(fullscreen), now);
+    }
+
+    /// Converts client pixels to a position like `pointer`.
+    fn to_pill(&self, x: i32, y: i32) -> (f32, f32) {
+        let scale = 96.0 / self.screen.dpi as f32;
+        let width = self.size.unwrap_or(ui::COLLAPSED).0;
+        (x as f32 * scale - width / 2.0, y as f32 * scale)
+    }
+
+    /// Handles the position of a mouse message.
+    fn point_at(&mut self, x: i32, y: i32, now: Duration) {
+        self.pointer = Some(self.to_pill(x, y));
+        self.hover(now);
+        if !self.dragging && !self.tracking {
+            self.track();
+        }
+    }
+
+    /// Where the pointer is, if it is over the window.
+    fn find_pointer(&self) -> Option<(f32, f32)> {
+        let mut point = POINT::default();
+        // SAFETY: `point` outlives the calls.
+        unsafe {
+            GetCursorPos(&mut point).ok()?;
+            if WindowFromPoint(point) != self.hwnd {
+                return None;
+            }
+            ScreenToClient(self.hwnd, &mut point).ok().ok()?;
+        }
+        Some(self.to_pill(point.x, point.y))
+    }
+
+    /// Tells `Reveal` whether the pointer is on the pill. The window is larger
+    /// than the pill during the animation.
+    fn hover(&mut self, now: Duration) {
+        let (width, height) = ui::pill_size(self.reveal.progress(now));
+        let inside = self
+            .pointer
+            .is_some_and(|(x, y)| x.abs() <= width / 2.0 && (0.0..height).contains(&y));
+        if inside {
+            self.reveal.enter(now);
+        } else {
+            self.reveal.leave(now);
+        }
+    }
+
+    /// The control under the pointer, once the open content shows.
+    fn control(&mut self, now: Duration) -> Option<Hit> {
+        let (x, y) = self.pointer?;
+        if self.reveal.progress(now) < 0.5 {
+            return None;
+        }
+        ui::hit_test(x + ui::EXPANDED.0 / 2.0, y)
+    }
+
+    fn drag(&mut self, now: Duration) {
+        if let Some((x, _)) = self.pointer {
+            let level = ui::slider_value(x + ui::EXPANDED.0 / 2.0);
+            self.apply(Event::Click(Hit::Volume(level)), now);
+        }
+    }
+
+    /// Expects an up-to-date hover state and a released mouse. The `CaptureLost`
+    /// that follows a release does nothing.
+    fn end_drag(&mut self, now: Duration) {
+        self.dragging = false;
+        self.reveal.hold(false, now);
+        // `WM_MOUSELEAVE` was not sent during the capture. If the pointer is
+        // already elsewhere, this sends it now.
+        self.track();
+    }
+
+    fn track(&mut self) {
+        let mut event = TRACKMOUSEEVENT {
+            cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE,
+            hwndTrack: self.hwnd,
+            dwHoverTime: 0,
+        };
+        // SAFETY: `event` outlives the call.
+        self.tracking = unsafe { TrackMouseEvent(&mut event) }.is_ok();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use windows::Win32::Graphics::Gdi::PtInRegion;
+
     use super::*;
 
     #[test]
@@ -137,10 +749,80 @@ mod tests {
             right: 0,
             bottom: 1180,
         };
-        let rect = pill_rect(monitor, 144);
+        let rect = pill_rect(monitor, 144, ui::COLLAPSED);
         assert_eq!(
             (rect.left, rect.top, rect.right, rect.bottom),
             (-1110, 100, -810, 148)
         );
+    }
+
+    #[test]
+    fn fullscreen_rules() {
+        let mon = RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        };
+        let part = RECT {
+            bottom: 1040,
+            ..mon
+        };
+        assert!(is_fullscreen(mon, mon, false, false));
+        assert!(!is_fullscreen(part, mon, false, false));
+        assert!(!is_fullscreen(mon, mon, true, true)); // maximized, taskbar auto-hide
+        let second = RECT {
+            left: 1920,
+            right: 3840,
+            ..mon
+        };
+        assert!(!is_fullscreen(second, mon, false, false));
+    }
+
+    #[test]
+    fn centers_with_offset_and_dpi() {
+        let mon = RECT {
+            left: 1920,
+            top: 0,
+            right: 3840,
+            bottom: 1080,
+        };
+        assert_eq!(
+            pill_rect(mon, 144, (200.0, 32.0)),
+            RECT {
+                left: 2730,
+                top: 0,
+                right: 3030,
+                bottom: 48
+            }
+        );
+    }
+
+    #[test]
+    fn region_frees_only_the_corners() {
+        for dpi in [96, 144, 192] {
+            let (width, height) = (to_px(420.0, dpi), to_px(150.0, dpi));
+            let radius = ui::corner_radius(1.0) * dpi as f32 / 96.0;
+            // SAFETY: the region is created, queried and freed here.
+            unsafe {
+                let region = pill_region(width, height, radius);
+                let inside = |x, y| PtInRegion(region, x, y).as_bool();
+                assert!(inside(0, 0) && inside(width - 1, 0));
+                assert!(inside(width / 2, height - 1) && inside(0, height / 2));
+                assert!(!inside(0, height - 1) && !inside(width - 1, height - 1));
+                // Every pixel that the curve touches stays inside.
+                for x in 0..radius as i32 {
+                    for y in 0..radius as i32 {
+                        let dx = radius - (x + 1) as f32;
+                        let dy = radius - (y + 1) as f32;
+                        if dx.hypot(dy) < radius {
+                            assert!(inside(x, height - 1 - y), "left {x} {y}");
+                            assert!(inside(width - 1 - x, height - 1 - y), "right {x} {y}");
+                        }
+                    }
+                }
+                let _ = DeleteObject(region.into());
+            }
+        }
     }
 }
