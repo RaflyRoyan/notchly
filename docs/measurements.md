@@ -1,4 +1,4 @@
-# Pengukuran Takik
+# Pengukuran Notchly
 
 ## Task 1: gerbang RAM prototipe pil (2026-12-22)
 
@@ -18,8 +18,8 @@ melewati batas 30 MB; WARP jauh di bawahnya.
 
 ```powershell
 cargo build --release
-.\target\release\takik.exe                 # atau --hardware / --warp
-.\scripts\measure.ps1 -ProcessName takik   # diam 300 detik, lalu CPU 60 detik
+.\target\release\notchly.exe                 # WARP; tambahkan --hardware untuk GPU
+.\scripts\measure.ps1 -ProcessName notchly   # diam 300 detik, lalu CPU 60 detik
 ```
 
 `RAM` adalah private working set. `Commit` (private bytes) dan `WS` (seluruh
@@ -36,7 +36,7 @@ working set) dibaca terpisah setelah `measure.ps1` selesai, sebagai pembanding.
 | Build akhir, tanpa argumen (WARP) | 1 | 3,01 | 0,0000 | 0,21 | 4,57 | 17,55 |
 
 Empat baris pertama diukur saat hardware masih default dan WARP dipilih dengan
-`--warp`. Baris terakhir diukur setelah WARP dijadikan default.
+`--warp` (argumen ini sekarang tidak dipakai lagi). Baris terakhir diukur setelah WARP dijadikan default.
 
 Antar-run selisihnya di bawah 0,2 MB.
 

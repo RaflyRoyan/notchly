@@ -66,7 +66,7 @@ pub fn run() -> Result<()> {
             lpfnWndProc: Some(wnd_proc),
             hInstance: instance.into(),
             hCursor: LoadCursorW(None, IDC_ARROW)?,
-            lpszClassName: w!("TakikPill"),
+            lpszClassName: w!("NotchlyPill"),
             ..Default::default()
         };
         if RegisterClassExW(&class) == 0 {
@@ -75,7 +75,7 @@ pub fn run() -> Result<()> {
         let hwnd = CreateWindowExW(
             WS_EX_NOREDIRECTIONBITMAP | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName,
-            w!("Takik"),
+            w!("Notchly"),
             WS_POPUP,
             rect.left,
             rect.top,

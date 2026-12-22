@@ -1,13 +1,13 @@
-# Takik: rancangan versi 1
+# Notchly: rancangan versi 1
 
 Tanggal: 2026-12-22
-Status: menunggu persetujuan
+Status: disetujui
 
-"Takik" adalah nama sementara dan mudah diganti.
+Nama "Notchly" dipilih pengguna untuk pemakaian pribadi. Aplikasi notch lain sudah memakai nama ini.
 
 ## Tujuan
 
-Membuat notch interaktif untuk Windows seperti [Poni](https://poni.web.id/), ditulis dengan Rust dan lebih ringan. Poni sudah memakai Rust melalui Tauri, dengan UI di dalam WebView2. Takik menghilangkan WebView dan menggambar UI secara native.
+Membuat notch interaktif untuk Windows seperti [Poni](https://poni.web.id/), ditulis dengan Rust dan lebih ringan. Poni sudah memakai Rust melalui Tauri, dengan UI di dalam WebView2. Notchly menghilangkan WebView dan menggambar UI secara native.
 
 ### Yang dikerjakan
 
@@ -113,7 +113,7 @@ Satu proses. Thread UI menjalankan message loop Win32. Callback dari Windows men
 | `volume` | `IAudioEndpointVolume` dan callback perubahan |
 | `timer` | Logika timer dan Pomodoro, tanpa memanggil API Windows |
 | `tray` | Ikon, menu, dan autostart |
-| `config` | Pengaturan di `%APPDATA%\Takik\config.toml` |
+| `config` | Pengaturan di `%APPDATA%\Notchly\config.toml` |
 
 ### Aturan hemat daya
 
@@ -129,7 +129,7 @@ Satu proses. Thread UI menjalankan message loop Win32. Callback dari Windows men
 - Perangkat grafis hilang: sumber daya grafis dibuat ulang.
 - Pengaturan rusak: pakai nilai default dan simpan file lama sebagai `config.toml.bak`.
 - Aplikasi dijalankan dua kali: instance kedua langsung keluar.
-- Error dicatat di `%APPDATA%\Takik\takik.log`, maksimal 1 MB.
+- Error dicatat di `%APPDATA%\Notchly\notchly.log`, maksimal 1 MB.
 
 ## Target ukuran
 
