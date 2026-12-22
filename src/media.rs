@@ -31,6 +31,7 @@ use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{HRESULT, HSTRING, Interface, Result};
 
 use crate::backoff::Backoff;
+use crate::log;
 use crate::state::{Cover, Event, MediaCommand, MediaInfo};
 use crate::window::EventSink;
 
@@ -69,13 +70,17 @@ pub fn start(sink: EventSink) -> MediaHandle {
     let (worker, messages) = channel();
     let refresh = worker.clone();
     // Without the thread, the pill shows that there is no music.
-    let _ = std::thread::Builder::new()
+    let thread = std::thread::Builder::new()
         .name("media".into())
         .spawn(move || {
-            if follow(&sink, refresh, &messages).is_err() {
+            if let Err(error) = follow(&sink, refresh, &messages) {
+                log::failed("Mengikuti musik", error);
                 sink.send(Event::Media(None));
             }
         });
+    if let Err(error) = thread {
+        log::failed("Memulai musik", error);
+    }
     MediaHandle { worker }
 }
 
@@ -124,7 +129,10 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Durati
     let mut backoff = Backoff::default();
     loop {
         match attempt() {
-            Err(error) if !UNAVAILABLE.contains(&error.code()) => sleep(backoff.pause()),
+            Err(error) if !UNAVAILABLE.contains(&error.code()) => {
+                log::failed("Menghubungi pemutar musik", error);
+                sleep(backoff.pause());
+            }
             result => return result,
         }
     }

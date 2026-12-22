@@ -1,9 +1,12 @@
 mod backoff;
+pub mod config;
 mod fullscreen;
+pub mod log;
 pub mod media;
 pub mod render;
 pub mod state;
 pub mod timer;
+pub mod tray;
 pub mod ui;
 pub mod volume;
 pub mod window;

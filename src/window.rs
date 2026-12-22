@@ -4,7 +4,7 @@
 //! before they return. So every message only queues an `Input`, and `pump` hands
 //! the inputs one by one to `Ui`, which it takes out of `UI` meanwhile.
 
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::Duration;
@@ -30,21 +30,24 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DispatchMessageW, EVENT_SYSTEM_FOREGROUND,
-    GetCursorPos, GetMessageW, HWND_TOPMOST, IDC_ARROW, KillTimer, LoadCursorW, MA_NOACTIVATE, MSG,
-    OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW, PostQuitMessage, RegisterClassExW,
-    SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, WM_APP, WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE,
-    WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT,
-    WM_POWERBROADCAST, WM_TIMECHANGE, WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
+    CHILDID_SELF, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EVENT_SYSTEM_FOREGROUND, EndMenu, GetCursorPos, GetMessageW, HWND_TOPMOST, IDC_ARROW,
+    KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
+    PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
+    WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_TIMECHANGE, WM_TIMER,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, Error, Result, w};
 
 pub use crate::fullscreen::is_fullscreen;
 use crate::fullscreen::{Recheck, Watcher};
+use crate::log;
 use crate::render::Renderer;
 use crate::state::{App, Effect, Event};
+use crate::tray::{Tray, WM_MENU};
 use crate::ui::{self, Hit, Reveal, Wake, to_px};
 
 const WM_EVENTS: u32 = WM_APP + 1;
@@ -108,6 +111,7 @@ impl EventSink {
 
 /// The open pill window.
 pub struct Window {
+    hwnd: HWND,
     sink: EventSink,
 }
 
@@ -115,7 +119,7 @@ impl Window {
     /// Creates and shows the pill. Renders in software (WARP) to stay within the
     /// RAM limit; `--hardware` on the command line uses the GPU. See
     /// `docs/measurements.md`.
-    pub fn open() -> Result<Window> {
+    pub fn open(format_24h: bool) -> Result<Window> {
         let warp = !std::env::args_os().any(|arg| arg == "--hardware");
 
         // SAFETY: plain Win32 calls on the UI thread; every pointer passed refers
@@ -169,7 +173,7 @@ impl Window {
                 recheck: Recheck::default(),
                 events: receiver,
                 outside: Box::new(|_| {}),
-                app: App::new(true),
+                app: App::new(format_24h),
                 reveal: Reveal::new(animate.as_bool()),
                 shown: false,
                 size: None,
@@ -184,11 +188,16 @@ impl Window {
                 dragging: false,
             })));
             queue(Input::Foreground);
+            // After the pill shows, because a busy Explorer can answer late.
+            match Tray::new(hwnd) {
+                Ok(tray) => TRAY.with(|slot| drop(slot.set(tray))),
+                Err(error) => log::failed("Menyiapkan tray", error),
+            }
             let sink = EventSink {
                 events,
                 hwnd: hwnd.0 as isize,
             };
-            Ok(Window { sink })
+            Ok(Window { hwnd, sink })
         }
     }
 
@@ -210,12 +219,18 @@ impl Window {
                 match GetMessageW(&mut msg, None, 0, 0).0 {
                     0 => break Ok(()),
                     -1 => break Err(Error::from_thread()),
+                    // Only here is `UI` certain to be free. Opened from the menu's own
+                    // loop, it would be a second menu; there `wnd_proc` ignores it.
+                    _ if msg.message == WM_MENU => open_menu(&self.sink),
                     _ => {
                         DispatchMessageW(&msg);
                     }
                 }
             }
         };
+        // After an error the window still exists, and with it the tray icon.
+        // SAFETY: no pointers.
+        let _ = unsafe { DestroyWindow(self.hwnd) };
         // Release hooks and graphics here rather than during thread exit.
         drop(UI.take());
         result
@@ -281,6 +296,7 @@ thread_local! {
     static INPUTS: RefCell<VecDeque<Input>> = const { RefCell::new(VecDeque::new()) };
     /// Empty while an input is being handled.
     static UI: Cell<Option<Box<Ui>>> = const { Cell::new(None) };
+    static TRAY: OnceCell<Tray> = const { OnceCell::new() };
 }
 
 /// Queues `input` and handles it now, or right after the one being handled.
@@ -292,6 +308,19 @@ fn queue(input: Input) {
         }
         UI.set(Some(ui));
     }
+}
+
+/// Runs the tray menu. `UI` stays available, so everything else goes on meanwhile.
+fn open_menu(sink: &EventSink) {
+    let Some(ui) = UI.take() else { return };
+    let (hidden, format_24h) = (ui.app.hidden(), ui.app.format_24h());
+    UI.set(Some(ui));
+    with_tray(|tray| tray.open_menu(hidden, format_24h, sink));
+}
+
+/// `None` without a tray.
+fn with_tray<T>(use_tray: impl FnOnce(&Tray) -> T) -> Option<T> {
+    TRAY.with(|tray| tray.get().map(use_tray))
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -326,10 +355,16 @@ unsafe extern "system" fn wnd_proc(
             return LRESULT(1);
         }
         WM_DESTROY => {
+            with_tray(Tray::remove);
             // SAFETY: no pointers.
-            unsafe { PostQuitMessage(0) };
+            unsafe {
+                // An open menu would keep the message loop waiting.
+                let _ = EndMenu();
+                PostQuitMessage(0);
+            }
             return LRESULT(0);
         }
+        _ if with_tray(|tray| tray.on_message(msg, lparam)) == Some(true) => return LRESULT(0),
         // SAFETY: called by the system with a valid window handle.
         _ => return unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     };
@@ -614,13 +649,20 @@ impl Ui {
         // one new renderer right away, then one per frame or `RENDERER_RETRY`.
         for _ in 0..2 {
             if self.renderer.is_none() {
-                self.renderer = Renderer::new(self.hwnd, self.screen.dpi, self.warp).ok();
+                self.renderer = Renderer::new(self.hwnd, self.screen.dpi, self.warp)
+                    .map_err(|error| log::failed("Menyiapkan grafis", error))
+                    .ok();
             }
             let Some(renderer) = &mut self.renderer else {
                 break;
             };
-            if renderer.draw(&scene, progress, width).is_ok() {
-                break;
+            match renderer.draw(&scene, progress, width) {
+                Ok(()) => {
+                    log::solved("Menyiapkan grafis");
+                    log::solved("Menggambar");
+                    break;
+                }
+                Err(error) => log::failed("Menggambar", error),
             }
             self.renderer = None;
         }

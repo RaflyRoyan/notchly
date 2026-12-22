@@ -128,3 +128,23 @@ tampil. Pil tidak dibuka. `measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik).
 - Memulai volume memakan sekitar 15 ms di thread UI, dan pindah perangkat 0,5
   sampai 9 ms (build debug, perangkat yang tidak dipakai).
 - Angka berasal dari satu run.
+
+## Task 8: tray, pengaturan, dan log (2026-12-22)
+
+PC yang sama seperti Task 1, mode WARP, monitor 1920 x 1080, skala 100%.
+
+### Cara ukur
+
+Ikon tray terpasang, menu dan pil tidak dibuka, volume dan pemutar musik pengguna
+sedang tampil. `measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik).
+
+### Hasil
+
+| Keadaan | RAM (MB) | CPU (%) | `.exe` (MB) | Commit (MB) | WS (MB) |
+|---|---|---|---|---|---|
+| Diam, dengan ikon tray | 4,31 | 0,0052 | 0,51 | 6,30 | 31,31 |
+
+### Catatan
+
+- RAM hampir sama dengan Task 7 (4,40 MB). `.exe` naik dari 0,32 menjadi 0,51 MB.
+- Angka berasal dari satu run.

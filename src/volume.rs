@@ -20,6 +20,7 @@ use windows::Win32::System::Com::{
 use windows::core::{GUID, PCWSTR, Result, implement};
 
 use crate::backoff::Backoff;
+use crate::log;
 use crate::state::{Event, VolumeInfo};
 use crate::window::EventSink;
 
@@ -77,8 +78,10 @@ impl Volume {
             Ok(endpoint) => {
                 self.endpoint = Some(endpoint);
                 self.backoff.reset();
+                log::solved("Membuka perangkat audio");
             }
             Err(error) => {
+                log::failed("Membuka perangkat audio", error.clone());
                 self.sink.send(Event::Volume(None));
                 // Windows reports when there is a device again, but not when a
                 // failing one recovers. Without `devices` it reports nothing.
@@ -121,11 +124,16 @@ impl Volume {
     }
 
     fn change(&self, set: impl FnOnce(&IAudioEndpointVolume) -> Result<()>) {
-        if let Some(endpoint) = &self.endpoint
-            && set(&endpoint.volume).is_err()
-        {
-            // `App` shows a value that the device did not take, so start over.
-            self.sink.send(Event::DefaultDeviceChanged);
+        let Some(endpoint) = &self.endpoint else {
+            return;
+        };
+        match set(&endpoint.volume) {
+            Ok(()) => log::solved("Mengubah volume"),
+            Err(error) => {
+                log::failed("Mengubah volume", error);
+                // `App` shows a value that the device did not take, so start over.
+                self.sink.send(Event::DefaultDeviceChanged);
+            }
         }
     }
 
@@ -141,7 +149,8 @@ impl Volume {
             retrying.store(false, Ordering::Relaxed);
             sink.send(Event::DefaultDeviceChanged);
         });
-        if thread.is_err() {
+        if let Err(error) = thread {
+            log::failed("Mencoba lagi perangkat audio", error);
             self.retrying.store(false, Ordering::Relaxed);
         }
     }

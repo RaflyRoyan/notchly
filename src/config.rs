@@ -1,0 +1,120 @@
+//! Settings in `config.toml`.
+
+use std::fs;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::log;
+
+const FILE: &str = "config.toml";
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub format_24h: bool,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self { format_24h: true }
+    }
+}
+
+/// The folder for the settings and the log. It may not exist yet.
+pub fn dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map_or_else(std::env::temp_dir, PathBuf::from)
+        .join("Notchly")
+}
+
+/// Reads the settings. Whatever is missing gets its default. A damaged file is
+/// renamed to `config.toml.bak`.
+pub fn load(dir: &Path) -> Config {
+    let path = dir.join(FILE);
+    let config = fs::read_to_string(&path).and_then(|text| {
+        toml::from_str(&text)
+            .map_err(|error| io::Error::new(ErrorKind::InvalidData, error.message()))
+    });
+    config.unwrap_or_else(|error| {
+        let damaged = error.kind() == ErrorKind::InvalidData;
+        if error.kind() != ErrorKind::NotFound {
+            log::failed("Membaca pengaturan", error);
+        }
+        if damaged && let Err(error) = fs::rename(&path, dir.join("config.toml.bak")) {
+            log::failed("Mencadangkan pengaturan", error);
+        }
+        Config::default()
+    })
+}
+
+pub fn save(dir: &Path, config: &Config) -> io::Result<()> {
+    let text = toml::to_string(config).map_err(io::Error::other)?;
+    fs::create_dir_all(dir)?;
+    fs::write(dir.join(FILE), text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A new folder, not created yet.
+    fn folder(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("notchly-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn missing_uses_default() {
+        let dir = folder("missing");
+        assert!(load(&dir).format_24h);
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        assert!(load(&dir).format_24h);
+        assert!(!dir.join("config.toml.bak").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn round_trip() {
+        let dir = folder("round-trip");
+        save(&dir, &Config { format_24h: false }).unwrap();
+        assert!(!load(&dir).format_24h);
+        save(&dir, &Config { format_24h: true }).unwrap();
+        assert!(load(&dir).format_24h);
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn broken_is_backed_up() {
+        let dir = folder("broken");
+        fs::create_dir(&dir).unwrap();
+        // The last one is not UTF-8.
+        for broken in [&b"[[["[..], b"format_24h = 5", b"\xFF\xFE["] {
+            fs::write(dir.join("config.toml"), broken).unwrap();
+            assert!(load(&dir).format_24h);
+            assert_eq!(fs::read(dir.join("config.toml.bak")).unwrap(), broken);
+            assert!(!dir.join("config.toml").exists());
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn edited_by_hand() {
+        let dir = folder("edited");
+        fs::create_dir(&dir).unwrap();
+        // A setting of a later version, a missing one, and the mark that Notepad adds.
+        for (text, format_24h) in [
+            ("format_24h = false\nnew = 1\n", false),
+            ("", true),
+            ("\u{FEFF}format_24h = false\r\n", false),
+        ] {
+            fs::write(dir.join("config.toml"), text).unwrap();
+            assert_eq!(load(&dir).format_24h, format_24h, "{text:?}");
+        }
+        assert!(!dir.join("config.toml.bak").exists());
+        fs::remove_dir_all(dir).unwrap();
+    }
+}

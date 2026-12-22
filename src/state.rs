@@ -130,6 +130,15 @@ impl App {
         !self.fullscreen && !self.hidden
     }
 
+    /// Whether the user hid the pill.
+    pub fn hidden(&self) -> bool {
+        self.hidden
+    }
+
+    pub fn format_24h(&self) -> bool {
+        self.format_24h
+    }
+
     /// Time left while the timer runs.
     pub fn timer_left(&self, now: Duration) -> Option<Duration> {
         (self.timer.status() == Status::Running).then(|| self.timer.remaining(now))
