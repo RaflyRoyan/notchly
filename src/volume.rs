@@ -5,7 +5,6 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
 
 use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
 use windows::Win32::Media::Audio::Endpoints::{
@@ -20,15 +19,12 @@ use windows::Win32::System::Com::{
 };
 use windows::core::{GUID, PCWSTR, Result, implement};
 
+use crate::backoff::Backoff;
 use crate::state::{Event, VolumeInfo};
 use crate::window::EventSink;
 
 /// Marks the changes made by Notchly in the notifications from Windows.
 const NOTCHLY_CONTEXT: GUID = GUID::from_u128(0x632c7b0c_28d2_46e9_a188_24d48e1ea67d);
-/// The pause before trying a failing device again doubles from the first to the
-/// second.
-const RETRY_PAUSE: Duration = Duration::from_secs(5);
-const RETRY_PAUSE_MAX: Duration = Duration::from_secs(60);
 
 /// What a volume notification means for the UI. `App` already shows the changes
 /// that Notchly made itself, and an echo would move the slider back during a drag.
@@ -45,35 +41,27 @@ fn is_default_output(flow: EDataFlow, role: ERole) -> bool {
 /// thread that created it.
 pub struct Volume {
     sink: EventSink,
-    enumerator: IMMDeviceEnumerator,
-    client: IMMNotificationClient,
+    /// Empty while Windows refuses to report devices.
+    devices: Option<Devices>,
     /// Empty without a working device.
     endpoint: Option<Endpoint>,
-    /// The next pause before trying a failing device again.
-    pause: Duration,
-    /// Whether a thread is waiting to do so.
+    backoff: Backoff,
+    /// Whether a thread is waiting to try again.
     retrying: Arc<AtomicBool>,
 }
 
 impl Volume {
-    /// Starts following the default device and sends its volume.
+    /// Starts following the default device and sends its volume. Fails only if this
+    /// thread cannot use COM; after other errors it tries again later.
     pub fn new(sink: EventSink) -> Result<Volume> {
         // SAFETY: no pointers. The thread keeps COM until it ends. It owns a
         // window, so it gets an apartment of its own.
         unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
-        // SAFETY: COM is initialized.
-        let enumerator: IMMDeviceEnumerator =
-            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }?;
-        let client = DeviceClient { sink: sink.clone() }.into();
-        // Before the first `rebind`, to not miss a change.
-        // SAFETY: `drop` unregisters the client.
-        unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }?;
         let mut volume = Volume {
             sink,
-            enumerator,
-            client,
+            devices: None,
             endpoint: None,
-            pause: RETRY_PAUSE,
+            backoff: Backoff::default(),
             retrying: Arc::default(),
         };
         volume.rebind();
@@ -85,27 +73,37 @@ impl Volume {
     pub fn rebind(&mut self) {
         // The old device must not send anything after this.
         self.endpoint = None;
-        // SAFETY: plain call.
-        let device = unsafe {
-            self.enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        };
-        match device.and_then(|device| Endpoint::open(&device, &self.sink)) {
+        match self.open_default() {
             Ok(endpoint) => {
                 self.endpoint = Some(endpoint);
-                self.pause = RETRY_PAUSE;
+                self.backoff.reset();
             }
             Err(error) => {
                 self.sink.send(Event::Volume(None));
                 // Windows reports when there is a device again, but not when a
-                // failing one recovers.
-                if error.code() == ERROR_NOT_FOUND.to_hresult() {
-                    self.pause = RETRY_PAUSE;
+                // failing one recovers. Without `devices` it reports nothing.
+                if self.devices.is_some() && error.code() == ERROR_NOT_FOUND.to_hresult() {
+                    self.backoff.reset();
                 } else {
                     self.retry_later();
                 }
             }
         }
+    }
+
+    fn open_default(&mut self) -> Result<Endpoint> {
+        let devices = match self.devices.take() {
+            Some(devices) => devices,
+            None => Devices::open(&self.sink)?,
+        };
+        let devices = self.devices.insert(devices);
+        // SAFETY: plain call.
+        let device = unsafe {
+            devices
+                .enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        }?;
+        Endpoint::open(&device, &self.sink)
     }
 
     /// Sets the level from 0 to 1. Muting stays as it is, and so does the balance
@@ -136,8 +134,7 @@ impl Volume {
         if self.retrying.swap(true, Ordering::Relaxed) {
             return;
         }
-        let pause = self.pause;
-        self.pause = (pause * 2).min(RETRY_PAUSE_MAX);
+        let pause = self.backoff.pause();
         let (sink, retrying) = (self.sink.clone(), self.retrying.clone());
         let thread = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(pause);
@@ -150,9 +147,28 @@ impl Volume {
     }
 }
 
-impl Drop for Volume {
+/// Finds devices, and reports changes of the default device until this is dropped.
+struct Devices {
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+}
+
+impl Devices {
+    fn open(sink: &EventSink) -> Result<Devices> {
+        // SAFETY: COM is initialized. `drop` unregisters the client.
+        unsafe {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
+            let client = DeviceClient { sink: sink.clone() }.into();
+            enumerator.RegisterEndpointNotificationCallback(&client)?;
+            Ok(Devices { enumerator, client })
+        }
+    }
+}
+
+impl Drop for Devices {
     fn drop(&mut self) {
-        // SAFETY: `new` registered the client.
+        // SAFETY: `open` registered the client.
         let _ = unsafe {
             self.enumerator
                 .UnregisterEndpointNotificationCallback(&self.client)

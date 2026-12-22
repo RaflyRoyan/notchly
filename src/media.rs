@@ -30,6 +30,7 @@ use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{HRESULT, HSTRING, Interface, Result};
 
+use crate::backoff::Backoff;
 use crate::state::{Cover, Event, MediaCommand, MediaInfo};
 use crate::window::EventSink;
 
@@ -41,9 +42,6 @@ const MAX_PIXELS: u64 = 4096 * 4096;
 /// How long the worker waits for one answer. Later answers are used when they
 /// arrive, so this only has to be long enough for players that respond.
 const PLAYER_TIMEOUT: Duration = Duration::from_secs(1);
-/// The pause between attempts to connect doubles from the first to the second.
-const CONNECT_PAUSE: Duration = Duration::from_secs(5);
-const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(60);
 /// Errors that mean that this Windows has no media sessions.
 const UNAVAILABLE: [HRESULT; 3] = [REGDB_E_CLASSNOTREG, E_NOINTERFACE, E_NOTIMPL];
 
@@ -123,13 +121,12 @@ fn connect(refresh: &Sender<Msg>) -> Result<Manager> {
 
 /// Repeats `attempt` until it succeeds or fails with one of `UNAVAILABLE`.
 fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Duration)) -> Result<T> {
-    let mut pause = CONNECT_PAUSE;
+    let mut backoff = Backoff::default();
     loop {
         match attempt() {
-            Err(error) if !UNAVAILABLE.contains(&error.code()) => sleep(pause),
+            Err(error) if !UNAVAILABLE.contains(&error.code()) => sleep(backoff.pause()),
             result => return result,
         }
-        pause = (pause * 2).min(CONNECT_PAUSE_MAX);
     }
 }
 
