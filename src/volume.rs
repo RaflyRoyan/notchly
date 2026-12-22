@@ -1,0 +1,355 @@
+//! Volume of the default output device.
+//!
+//! Windows calls the callbacks on threads of its own. They only send events; all
+//! calls to the device come from the UI thread.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use windows::Win32::Foundation::{ERROR_NOT_FOUND, PROPERTYKEY};
+use windows::Win32::Media::Audio::Endpoints::{
+    IAudioEndpointVolume, IAudioEndpointVolumeCallback, IAudioEndpointVolumeCallback_Impl,
+};
+use windows::Win32::Media::Audio::{
+    AUDIO_VOLUME_NOTIFICATION_DATA, DEVICE_STATE, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
+    IMMNotificationClient, IMMNotificationClient_Impl, MMDeviceEnumerator, eMultimedia, eRender,
+};
+use windows::Win32::System::Com::{
+    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+};
+use windows::core::{GUID, PCWSTR, Result, implement};
+
+use crate::state::{Event, VolumeInfo};
+use crate::window::EventSink;
+
+/// Marks the changes made by Notchly in the notifications from Windows.
+const NOTCHLY_CONTEXT: GUID = GUID::from_u128(0x632c7b0c_28d2_46e9_a188_24d48e1ea67d);
+/// The pause before trying a failing device again doubles from the first to the
+/// second.
+const RETRY_PAUSE: Duration = Duration::from_secs(5);
+const RETRY_PAUSE_MAX: Duration = Duration::from_secs(60);
+
+/// What a volume notification means for the UI. `App` already shows the changes
+/// that Notchly made itself, and an echo would move the slider back during a drag.
+pub fn from_notification(context: GUID, level: f32, muted: bool) -> Option<VolumeInfo> {
+    (context != NOTCHLY_CONTEXT).then_some(VolumeInfo { level, muted })
+}
+
+/// Whether a change of default device concerns the device that Notchly controls.
+fn is_default_output(flow: EDataFlow, role: ERole) -> bool {
+    flow == eRender && role == eMultimedia
+}
+
+/// Follows and sets the volume of the default output device. Belongs to the
+/// thread that created it.
+pub struct Volume {
+    sink: EventSink,
+    enumerator: IMMDeviceEnumerator,
+    client: IMMNotificationClient,
+    /// Empty without a working device.
+    endpoint: Option<Endpoint>,
+    /// The next pause before trying a failing device again.
+    pause: Duration,
+    /// Whether a thread is waiting to do so.
+    retrying: Arc<AtomicBool>,
+}
+
+impl Volume {
+    /// Starts following the default device and sends its volume.
+    pub fn new(sink: EventSink) -> Result<Volume> {
+        // SAFETY: no pointers. The thread keeps COM until it ends. It owns a
+        // window, so it gets an apartment of its own.
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }.ok()?;
+        // SAFETY: COM is initialized.
+        let enumerator: IMMDeviceEnumerator =
+            unsafe { CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER) }?;
+        let client = DeviceClient { sink: sink.clone() }.into();
+        // Before the first `rebind`, to not miss a change.
+        // SAFETY: `drop` unregisters the client.
+        unsafe { enumerator.RegisterEndpointNotificationCallback(&client) }?;
+        let mut volume = Volume {
+            sink,
+            enumerator,
+            client,
+            endpoint: None,
+            pause: RETRY_PAUSE,
+            retrying: Arc::default(),
+        };
+        volume.rebind();
+        Ok(volume)
+    }
+
+    /// Switches to the current default device and sends its volume, or `None` if
+    /// there is no working device.
+    pub fn rebind(&mut self) {
+        // The old device must not send anything after this.
+        self.endpoint = None;
+        // SAFETY: plain call.
+        let device = unsafe {
+            self.enumerator
+                .GetDefaultAudioEndpoint(eRender, eMultimedia)
+        };
+        match device.and_then(|device| Endpoint::open(&device, &self.sink)) {
+            Ok(endpoint) => {
+                self.endpoint = Some(endpoint);
+                self.pause = RETRY_PAUSE;
+            }
+            Err(error) => {
+                self.sink.send(Event::Volume(None));
+                // Windows reports when there is a device again, but not when a
+                // failing one recovers.
+                if error.code() == ERROR_NOT_FOUND.to_hresult() {
+                    self.pause = RETRY_PAUSE;
+                } else {
+                    self.retry_later();
+                }
+            }
+        }
+    }
+
+    /// Sets the level from 0 to 1. Muting stays as it is, and so does the balance
+    /// between channels, except that Windows forgets it at 0.
+    pub fn set_level(&self, level: f32) {
+        self.change(|volume| {
+            // SAFETY: the context is a constant.
+            unsafe { volume.SetMasterVolumeLevelScalar(level, &NOTCHLY_CONTEXT) }
+        });
+    }
+
+    pub fn set_mute(&self, muted: bool) {
+        // SAFETY: the context is a constant.
+        self.change(|volume| unsafe { volume.SetMute(muted, &NOTCHLY_CONTEXT) });
+    }
+
+    fn change(&self, set: impl FnOnce(&IAudioEndpointVolume) -> Result<()>) {
+        if let Some(endpoint) = &self.endpoint
+            && set(&endpoint.volume).is_err()
+        {
+            // `App` shows a value that the device did not take, so start over.
+            self.sink.send(Event::DefaultDeviceChanged);
+        }
+    }
+
+    /// Asks for a rebind after a pause, unless that is already planned.
+    fn retry_later(&mut self) {
+        if self.retrying.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let pause = self.pause;
+        self.pause = (pause * 2).min(RETRY_PAUSE_MAX);
+        let (sink, retrying) = (self.sink.clone(), self.retrying.clone());
+        let thread = std::thread::Builder::new().spawn(move || {
+            std::thread::sleep(pause);
+            retrying.store(false, Ordering::Relaxed);
+            sink.send(Event::DefaultDeviceChanged);
+        });
+        if thread.is_err() {
+            self.retrying.store(false, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for Volume {
+    fn drop(&mut self) {
+        // SAFETY: `new` registered the client.
+        let _ = unsafe {
+            self.enumerator
+                .UnregisterEndpointNotificationCallback(&self.client)
+        };
+    }
+}
+
+/// A device whose volume changes are sent to the UI thread until this is dropped.
+struct Endpoint {
+    volume: IAudioEndpointVolume,
+    callback: IAudioEndpointVolumeCallback,
+    gate: Arc<Gate>,
+}
+
+impl Endpoint {
+    /// Sends the current volume of `device` and follows its changes.
+    fn open(device: &IMMDevice, sink: &EventSink) -> Result<Endpoint> {
+        let gate = Arc::new(Gate::default());
+        let callback = VolumeCallback {
+            sink: sink.clone(),
+            gate: gate.clone(),
+        };
+        // SAFETY: `drop` unregisters the callback.
+        let endpoint = unsafe {
+            let volume: IAudioEndpointVolume = device.Activate(CLSCTX_INPROC_SERVER, None)?;
+            let callback = callback.into();
+            volume.RegisterControlChangeNotify(&callback)?;
+            Endpoint {
+                volume,
+                callback,
+                gate,
+            }
+        };
+        // Read after registering, to not miss a change.
+        // SAFETY: plain calls.
+        let (level, muted) = unsafe {
+            (
+                endpoint.volume.GetMasterVolumeLevelScalar()?,
+                endpoint.volume.GetMute()?.as_bool(),
+            )
+        };
+        endpoint
+            .gate
+            .reading(|| sink.send(Event::Volume(Some(VolumeInfo { level, muted }))));
+        Ok(endpoint)
+    }
+}
+
+impl Drop for Endpoint {
+    fn drop(&mut self) {
+        // A callback can still be running. It sends its event before this returns,
+        // or not at all.
+        self.gate.close();
+        // SAFETY: `open` registered the callback.
+        let _ = unsafe { self.volume.UnregisterControlChangeNotify(&self.callback) };
+    }
+}
+
+#[derive(Default, PartialEq)]
+enum Stage {
+    /// The volume at the start is not known yet.
+    #[default]
+    Opening,
+    Following,
+    Closed,
+}
+
+/// Keeps the events of one device in order. Held only to send an event, which
+/// does not wait, and never during a call to the device.
+#[derive(Default)]
+struct Gate(Mutex<Stage>);
+
+impl Gate {
+    /// Sends a change, unless the device was released.
+    fn change(&self, send: impl FnOnce()) {
+        let mut stage = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *stage != Stage::Closed {
+            *stage = Stage::Following;
+            send();
+        }
+    }
+
+    /// Sends the volume read at the start, unless a newer change came first.
+    fn reading(&self, send: impl FnOnce()) {
+        let mut stage = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        if *stage == Stage::Opening {
+            *stage = Stage::Following;
+            send();
+        }
+    }
+
+    fn close(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Stage::Closed;
+    }
+}
+
+#[implement(IAudioEndpointVolumeCallback)]
+struct VolumeCallback {
+    sink: EventSink,
+    gate: Arc<Gate>,
+}
+
+impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
+    fn OnNotify(&self, data: *mut AUDIO_VOLUME_NOTIFICATION_DATA) -> Result<()> {
+        // SAFETY: Windows passes data that is valid during the call.
+        if let Some(data) = unsafe { data.as_ref() }
+            && let Some(volume) = from_notification(
+                data.guidEventContext,
+                data.fMasterVolume,
+                data.bMuted.as_bool(),
+            )
+        {
+            self.gate
+                .change(|| self.sink.send(Event::Volume(Some(volume))));
+        }
+        Ok(())
+    }
+}
+
+#[implement(IMMNotificationClient)]
+struct DeviceClient {
+    sink: EventSink,
+}
+
+impl IMMNotificationClient_Impl for DeviceClient_Impl {
+    /// `device` is null when the last device went away.
+    fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _device: &PCWSTR) -> Result<()> {
+        if is_default_output(flow, role) {
+            self.sink.send(Event::DefaultDeviceChanged);
+        }
+        Ok(())
+    }
+
+    fn OnDeviceStateChanged(&self, _device: &PCWSTR, _state: DEVICE_STATE) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceAdded(&self, _device: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnDeviceRemoved(&self, _device: &PCWSTR) -> Result<()> {
+        Ok(())
+    }
+
+    fn OnPropertyValueChanged(&self, _device: &PCWSTR, _key: &PROPERTYKEY) -> Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use windows::Win32::Media::Audio::{eCapture, eCommunications, eConsole};
+
+    use super::*;
+
+    #[test]
+    fn ignores_own_changes() {
+        assert_eq!(from_notification(NOTCHLY_CONTEXT, 0.5, false), None);
+        assert_eq!(
+            from_notification(GUID::zeroed(), 0.5, false),
+            Some(VolumeInfo {
+                level: 0.5,
+                muted: false
+            })
+        );
+    }
+
+    #[test]
+    fn follows_only_the_default_multimedia_output() {
+        assert!(is_default_output(eRender, eMultimedia));
+        assert!(!is_default_output(eRender, eConsole));
+        assert!(!is_default_output(eRender, eCommunications));
+        assert!(!is_default_output(eCapture, eMultimedia));
+    }
+
+    #[test]
+    fn released_device_sends_nothing() {
+        let gate = Gate::default();
+        gate.close();
+        gate.change(|| panic!("sent a change"));
+        gate.reading(|| panic!("sent a reading"));
+    }
+
+    #[test]
+    fn a_change_replaces_an_older_reading() {
+        let gate = Gate::default();
+        let mut sent = vec![];
+        gate.change(|| sent.push("change"));
+        gate.reading(|| sent.push("reading"));
+        gate.change(|| sent.push("change"));
+        assert_eq!(sent, ["change", "change"]);
+
+        let gate = Gate::default();
+        let mut sent = vec![];
+        gate.reading(|| sent.push("reading"));
+        gate.change(|| sent.push("change"));
+        assert_eq!(sent, ["reading", "change"]);
+    }
+}

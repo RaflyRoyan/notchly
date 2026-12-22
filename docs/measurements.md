@@ -106,3 +106,25 @@ kali berturut-turut dengan sampul bergantian. Setelah itu
 - WS naik dari sekitar 17,5 menjadi 32 MB. Selisihnya dengan RAM adalah halaman
   yang bisa dipakai bersama proses lain, misalnya DLL Windows.
 - Angka berasal dari satu run.
+
+## Task 7: volume (2026-12-22)
+
+PC yang sama seperti Task 1, mode WARP, monitor 1920 x 1080, skala 100%.
+
+### Cara ukur
+
+Volume mengikuti perangkat output default, dan pemutar musik pengguna sedang
+tampil. Pil tidak dibuka. `measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik).
+
+### Hasil
+
+| Keadaan | RAM (MB) | CPU (%) | `.exe` (MB) | Commit (MB) | WS (MB) |
+|---|---|---|---|---|---|
+| Diam, volume dan musik tampil | 4,40 | 0,0013 | 0,32 | 6,53 | 30,23 |
+
+### Catatan
+
+- RAM hampir sama dengan Task 6 (4,35 MB untuk pil yang belum pernah dibuka).
+- Memulai volume memakan sekitar 15 ms di thread UI, dan pindah perangkat 0,5
+  sampai 9 ms (build debug, perangkat yang tidak dipakai).
+- Angka berasal dari satu run.
