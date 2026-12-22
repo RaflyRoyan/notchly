@@ -18,14 +18,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{Error, Result, w};
 
 use crate::render::Renderer;
+use crate::ui::to_px;
 
 const PILL_WIDTH: f32 = 200.0;
 const PILL_HEIGHT: f32 = 32.0;
-
-/// Converts DIP to physical pixels.
-pub(crate) fn to_px(dip: f32, dpi: u32) -> i32 {
-    (dip * dpi as f32 / 96.0).round() as i32
-}
 
 /// Window rectangle of the pill: centred on the top edge of `monitor`.
 fn pill_rect(monitor: RECT, dpi: u32) -> RECT {
@@ -132,13 +128,6 @@ unsafe extern "system" fn wnd_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn to_px_scales_by_dpi() {
-        assert_eq!(to_px(200.0, 96), 200);
-        assert_eq!(to_px(200.0, 144), 300);
-        assert_eq!(to_px(32.0, 120), 40);
-    }
 
     #[test]
     fn pill_rect_is_centred_on_the_top_edge() {

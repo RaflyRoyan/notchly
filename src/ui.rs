@@ -1,0 +1,387 @@
+//! Layout, hit areas and reveal animation. Sizes are in DIP, and callers pass
+//! `now` as the time since boot.
+
+use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Rect {
+    pub x: f32,
+    pub y: f32,
+    pub w: f32,
+    pub h: f32,
+}
+
+impl Rect {
+    const fn new(x: f32, y: f32, w: f32, h: f32) -> Self {
+        Self { x, y, w, h }
+    }
+
+    fn contains(&self, x: f32, y: f32) -> bool {
+        x >= self.x && x < self.x + self.w && y >= self.y && y < self.y + self.h
+    }
+}
+
+pub const COLLAPSED: (f32, f32) = (200.0, 32.0);
+pub const EXPANDED: (f32, f32) = (420.0, 150.0);
+
+pub const COVER: Rect = Rect::new(12.0, 12.0, 64.0, 64.0);
+pub const TITLE: Rect = Rect::new(88.0, 12.0, 240.0, 20.0);
+pub const ARTIST: Rect = Rect::new(88.0, 34.0, 240.0, 18.0);
+pub const CLOCK: Rect = Rect::new(340.0, 12.0, 68.0, 20.0);
+pub const PREV: Rect = Rect::new(150.0, 56.0, 28.0, 28.0);
+pub const PLAY: Rect = Rect::new(190.0, 56.0, 28.0, 28.0);
+pub const NEXT: Rect = Rect::new(230.0, 56.0, 28.0, 28.0);
+pub const MUTE: Rect = Rect::new(12.0, 108.0, 28.0, 28.0);
+pub const SLIDER: Rect = Rect::new(48.0, 108.0, 132.0, 28.0);
+pub const TIMER_LABEL: Rect = Rect::new(208.0, 108.0, 120.0, 28.0);
+pub const TIMER_TOGGLE: Rect = Rect::new(336.0, 108.0, 28.0, 28.0);
+pub const TIMER_RESET: Rect = Rect::new(372.0, 108.0, 28.0, 28.0);
+
+/// Converts DIP to physical pixels.
+pub(crate) fn to_px(dip: f32, dpi: u32) -> i32 {
+    (dip * dpi as f32 / 96.0).round() as i32
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Hit {
+    Prev,
+    PlayPause,
+    Next,
+    Mute,
+    Volume(f32),
+    TimerPreset,
+    TimerToggle,
+    TimerReset,
+}
+
+/// The control at (`x`, `y`), in coordinates of the expanded pill.
+pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
+    [
+        (PREV, Hit::Prev),
+        (PLAY, Hit::PlayPause),
+        (NEXT, Hit::Next),
+        (MUTE, Hit::Mute),
+        (SLIDER, Hit::Volume(slider_value(x))),
+        (TIMER_LABEL, Hit::TimerPreset),
+        (TIMER_TOGGLE, Hit::TimerToggle),
+        (TIMER_RESET, Hit::TimerReset),
+    ]
+    .into_iter()
+    .find_map(|(rect, hit)| rect.contains(x, y).then_some(hit))
+}
+
+/// Volume for a pointer at `x`, also when it is dragged past the slider ends.
+pub fn slider_value(x: f32) -> f32 {
+    ((x - SLIDER.x) / SLIDER.w).clamp(0.0, 1.0)
+}
+
+pub fn format_clock(hour: u32, minute: u32, h24: bool) -> String {
+    if h24 {
+        return format!("{hour:02}:{minute:02}");
+    }
+    let suffix = if hour < 12 { "AM" } else { "PM" };
+    let hour = match hour % 12 {
+        0 => 12,
+        h => h,
+    };
+    format!("{hour}:{minute:02} {suffix}")
+}
+
+const ANIMATION: Duration = Duration::from_millis(200);
+const CLOSE_DELAY: Duration = Duration::from_millis(300);
+
+/// What the message loop has to wait for.
+#[derive(Debug, PartialEq)]
+pub enum Wake {
+    /// Nothing changes without further input.
+    None,
+    /// An animation is running: draw the next frame.
+    Frame,
+    /// A transition starts at this time.
+    At(Duration),
+}
+
+/// Whether the pill is open, and how far the animation towards that has got.
+pub struct Reveal {
+    animate: bool,
+    inside: bool,
+    held: bool,
+    /// End of the delay after the pointer left.
+    linger_until: Option<Duration>,
+    /// Latest `open_for` deadline.
+    open_until: Option<Duration>,
+    /// Direction of the current transition.
+    open: bool,
+    /// Start of the current transition, and the linear position at that time.
+    since: Duration,
+    from: f32,
+}
+
+impl Reveal {
+    pub fn new(animate: bool) -> Self {
+        Self {
+            animate,
+            inside: false,
+            held: false,
+            linger_until: None,
+            open_until: None,
+            open: false,
+            since: Duration::ZERO,
+            from: 0.0,
+        }
+    }
+
+    pub fn enter(&mut self, now: Duration) {
+        self.settle(now);
+        self.inside = true;
+        self.apply(now);
+    }
+
+    pub fn leave(&mut self, now: Duration) {
+        self.settle(now);
+        if self.inside && !self.held {
+            self.linger_until = Some(now + CLOSE_DELAY);
+        }
+        self.inside = false;
+        self.apply(now);
+    }
+
+    /// Keeps the pill open while a drag is in progress.
+    pub fn hold(&mut self, held: bool, now: Duration) {
+        self.settle(now);
+        if self.held && !held && !self.inside {
+            self.linger_until = Some(now + CLOSE_DELAY);
+        }
+        self.held = held;
+        self.apply(now);
+    }
+
+    pub fn open_for(&mut self, now: Duration, length: Duration) {
+        self.settle(now);
+        self.open_until = self.open_until.max(Some(now + length));
+        self.apply(now);
+    }
+
+    /// 0 is closed, 1 is open.
+    pub fn progress(&mut self, now: Duration) -> f32 {
+        self.settle(now);
+        // Ease out.
+        let left = 1.0 - self.position(now);
+        1.0 - left * left
+    }
+
+    pub fn next_wake(&mut self, now: Duration) -> Wake {
+        self.settle(now);
+        let target = if self.open { 1.0 } else { 0.0 };
+        if self.position(now) != target {
+            return Wake::Frame;
+        }
+        match self.deadline() {
+            Some(at) if self.open && !self.inside && !self.held => Wake::At(at),
+            _ => Wake::None,
+        }
+    }
+
+    /// The time until which the pill stays open without pointer or drag.
+    fn deadline(&self) -> Option<Duration> {
+        self.linger_until.max(self.open_until)
+    }
+
+    /// Starts a close that fell due at or before `now`, dated at its deadline.
+    fn settle(&mut self, now: Duration) {
+        if self.open
+            && !self.inside
+            && !self.held
+            && let Some(at) = self.deadline()
+            && at <= now
+        {
+            self.turn(false, at);
+        }
+    }
+
+    /// Turns the transition around if an input changed what is wanted.
+    fn apply(&mut self, now: Duration) {
+        let open = self.inside || self.held || self.deadline().is_some_and(|at| now < at);
+        if open != self.open {
+            self.turn(open, now);
+        }
+    }
+
+    fn turn(&mut self, open: bool, at: Duration) {
+        self.from = self.position(at);
+        self.since = at;
+        self.open = open;
+    }
+
+    /// Linear position of the animation, 0 to 1.
+    fn position(&self, now: Duration) -> f32 {
+        if !self.animate {
+            return if self.open { 1.0 } else { 0.0 };
+        }
+        let elapsed = now.saturating_sub(self.since);
+        let step = elapsed.as_nanos() as f32 / ANIMATION.as_nanos() as f32;
+        let step = if self.open { step } else { -step };
+        (self.from + step).clamp(0.0, 1.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    #[test]
+    fn to_px_scales_by_dpi() {
+        assert_eq!(to_px(200.0, 96), 200);
+        assert_eq!(to_px(200.0, 144), 300);
+        assert_eq!(to_px(32.0, 120), 40);
+    }
+
+    #[test]
+    fn hits_controls() {
+        assert_eq!(hit_test(200.0, 70.0), Some(Hit::PlayPause));
+        assert_eq!(hit_test(114.0, 120.0), Some(Hit::Volume(0.5)));
+        assert_eq!(hit_test(5.0, 5.0), None);
+        assert_eq!((slider_value(-9.0), slider_value(999.0)), (0.0, 1.0));
+    }
+
+    #[test]
+    fn each_control_has_its_own_hit() {
+        for (rect, hit) in [
+            (PREV, Hit::Prev),
+            (PLAY, Hit::PlayPause),
+            (NEXT, Hit::Next),
+            (MUTE, Hit::Mute),
+            (TIMER_LABEL, Hit::TimerPreset),
+            (TIMER_TOGGLE, Hit::TimerToggle),
+            (TIMER_RESET, Hit::TimerReset),
+        ] {
+            assert_eq!(hit_test(rect.x, rect.y), Some(hit));
+            assert_eq!(
+                hit_test(rect.x + rect.w - 0.5, rect.y + rect.h - 0.5),
+                Some(hit)
+            );
+            assert_eq!(hit_test(rect.x, rect.y + rect.h), None);
+        }
+        for rect in [COVER, TITLE, ARTIST, CLOCK] {
+            assert_eq!(hit_test(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), None);
+        }
+    }
+
+    #[test]
+    fn formats_clock() {
+        assert_eq!(format_clock(14, 5, true), "14:05");
+        assert_eq!(format_clock(14, 5, false), "2:05 PM");
+        assert_eq!(format_clock(0, 5, false), "12:05 AM");
+        assert_eq!(format_clock(12, 0, false), "12:00 PM");
+    }
+
+    #[test]
+    fn opens_then_closes_after_delay() {
+        let mut r = Reveal::new(true);
+        r.enter(ms(0));
+        assert_eq!(r.progress(ms(0)), 0.0);
+        assert_eq!(r.next_wake(ms(100)), Wake::Frame);
+        assert_eq!(r.progress(ms(200)), 1.0);
+        assert_eq!(r.next_wake(ms(200)), Wake::None);
+        r.leave(ms(1000));
+        assert_eq!(r.next_wake(ms(1000)), Wake::At(ms(1300)));
+        assert_eq!(r.progress(ms(1299)), 1.0);
+        assert_eq!(r.progress(ms(1500)), 0.0);
+    }
+
+    #[test]
+    fn reentering_cancels_close() {
+        let mut r = Reveal::new(false);
+        r.enter(ms(0));
+        r.leave(ms(100));
+        r.enter(ms(300));
+        assert_eq!(r.progress(ms(900)), 1.0);
+    }
+
+    #[test]
+    fn dragging_keeps_open() {
+        let mut r = Reveal::new(false);
+        r.enter(ms(0));
+        r.hold(true, ms(10));
+        r.leave(ms(20));
+        assert_eq!(r.progress(ms(5000)), 1.0);
+        r.hold(false, ms(5000));
+        assert_eq!(r.progress(ms(5300)), 0.0);
+    }
+
+    #[test]
+    fn timed_open_and_no_animation() {
+        let mut r = Reveal::new(false);
+        r.open_for(ms(0), ms(5000));
+        assert_eq!(r.progress(ms(0)), 1.0);
+        assert_eq!(r.progress(ms(5000)), 0.0);
+    }
+
+    #[test]
+    fn latest_reason_to_stay_open_wins() {
+        let mut r = Reveal::new(false);
+        r.open_for(ms(0), ms(5000));
+        r.enter(ms(10));
+        r.leave(ms(20));
+        assert_eq!(r.next_wake(ms(20)), Wake::At(ms(5000)));
+        r.enter(ms(4900));
+        r.leave(ms(4900));
+        r.open_for(ms(4900), ms(10));
+        assert_eq!(r.next_wake(ms(4900)), Wake::At(ms(5200)));
+    }
+
+    #[test]
+    fn reversing_does_not_jump() {
+        let mut r = Reveal::new(true);
+        r.enter(ms(0));
+        let opening = r.progress(ms(100));
+        assert!(opening > 0.0 && opening < 1.0);
+        r.hold(true, ms(100));
+        r.leave(ms(100));
+        r.hold(false, ms(100));
+        r.open_for(ms(100), ms(10));
+        // Turns around at the deadline (400 ms), after fully opening.
+        assert_eq!(r.progress(ms(400)), 1.0);
+        let closing = r.progress(ms(450));
+        r.enter(ms(450));
+        assert_eq!(r.progress(ms(450)), closing);
+        assert!(r.progress(ms(460)) > closing);
+        assert_eq!(r.progress(ms(500)), 1.0);
+    }
+
+    #[test]
+    fn mid_animation_close_starts_from_current_progress() {
+        let mut r = Reveal::new(true);
+        r.open_for(ms(0), ms(100));
+        let at_deadline = r.progress(ms(100));
+        let after = r.progress(ms(101));
+        assert!(after < at_deadline && at_deadline - after < 0.02);
+        assert_eq!(r.next_wake(ms(150)), Wake::Frame);
+        assert_eq!(r.progress(ms(200)), 0.0);
+        assert_eq!(r.next_wake(ms(200)), Wake::None);
+    }
+
+    #[test]
+    fn overdue_close_counts_from_its_deadline() {
+        let start = || {
+            let mut r = Reveal::new(true);
+            r.enter(ms(0));
+            r.leave(ms(500));
+            r
+        };
+        let mut often = start();
+        for t in 500..=850 {
+            often.progress(ms(t));
+        }
+        let mut once = start();
+        assert_eq!(once.progress(ms(850)), often.progress(ms(850)));
+        // An event arriving late still sees the close that was due at 800 ms.
+        let mut late = start();
+        late.enter(ms(850));
+        assert_eq!(late.progress(ms(850)), often.progress(ms(850)));
+    }
+}

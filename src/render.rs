@@ -32,7 +32,7 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 use windows::core::{Interface, Result, w};
 
-use crate::window::to_px;
+use crate::ui::to_px;
 
 /// Buffer size in DIP, large enough for the expanded pill. The window clips it.
 const BUFFER_WIDTH: f32 = 420.0;
