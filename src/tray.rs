@@ -21,16 +21,16 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyIcon,
     DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, LR_DEFAULTCOLOR, MENU_ITEM_FLAGS,
-    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW,
+    MF_CHECKED, MF_GRAYED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW,
     SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenuEx, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::backoff::Backoff;
-use crate::config::{self, Config};
+use crate::config::Config;
 use crate::log;
-use crate::prayer::{CITIES, City};
+use crate::prayer::CITIES;
 use crate::state::Event;
 use crate::window::EventSink;
 
@@ -51,21 +51,18 @@ const APPROVED_KEY: PCWSTR =
 const RUN_VALUE: PCWSTR = w!("Notchly");
 
 /// What the menu shows.
-#[derive(Clone, Copy)]
 pub struct MenuState {
     /// The user hid the pill.
     pub hidden: bool,
     pub autostart: bool,
-    pub format_24h: bool,
-    pub city: Option<&'static City>,
+    pub config: Config,
 }
 
 #[derive(Debug, PartialEq)]
 pub enum MenuAction {
     ToggleHidden,
     SetAutostart(bool),
-    SetFormat24h(bool),
-    SetCity(Option<&'static City>),
+    Configure(Config),
     Quit,
 }
 
@@ -74,22 +71,43 @@ const AUTOSTART: i32 = 2;
 const FORMAT_24H: i32 = 3;
 const QUIT: i32 = 4;
 const NO_CITY: i32 = 5;
+const STATS: i32 = 6;
+const PRAYER_SOUND: i32 = 7;
+/// The first of `REMINDERS`; the others follow.
+const FIRST_REMINDER: i32 = 20;
 /// The first of `CITIES`; the others follow.
 const FIRST_CITY: i32 = 100;
 
+/// Minutes before a prayer.
+const REMINDERS: [(u32, PCWSTR); 5] = [
+    (0, w!("Hanya saat waktunya masuk")),
+    (5, w!("5 menit sebelumnya")),
+    (10, w!("10 menit sebelumnya")),
+    (15, w!("15 menit sebelumnya")),
+    (30, w!("30 menit sebelumnya")),
+];
+
 /// What choosing the item `id` means. `None` if the menu was closed (0).
-fn action(id: i32, state: MenuState) -> Option<MenuAction> {
+fn action(id: i32, state: &MenuState) -> Option<MenuAction> {
+    let mut config = state.config.clone();
     match id {
-        TOGGLE_HIDDEN => Some(MenuAction::ToggleHidden),
-        AUTOSTART => Some(MenuAction::SetAutostart(!state.autostart)),
-        FORMAT_24H => Some(MenuAction::SetFormat24h(!state.format_24h)),
-        QUIT => Some(MenuAction::Quit),
-        NO_CITY => Some(MenuAction::SetCity(None)),
-        _ => {
-            let city = CITIES.get(usize::try_from(id - FIRST_CITY).ok()?)?;
-            Some(MenuAction::SetCity(Some(city)))
+        TOGGLE_HIDDEN => return Some(MenuAction::ToggleHidden),
+        AUTOSTART => return Some(MenuAction::SetAutostart(!state.autostart)),
+        QUIT => return Some(MenuAction::Quit),
+        FORMAT_24H => config.format_24h = !config.format_24h,
+        STATS => config.show_stats = !config.show_stats,
+        PRAYER_SOUND => config.prayer_sound = !config.prayer_sound,
+        NO_CITY => config.city = None,
+        FIRST_CITY.. => {
+            let city = CITIES.get((id - FIRST_CITY) as usize)?;
+            config.city = Some(city.name.to_owned());
         }
+        FIRST_REMINDER.. => {
+            config.reminder_minutes = REMINDERS.get((id - FIRST_REMINDER) as usize)?.0;
+        }
+        _ => return None,
     }
+    Some(MenuAction::Configure(config))
 }
 
 /// The tray icon of a window.
@@ -175,21 +193,14 @@ impl Tray {
 
     /// Shows the menu and does what the user chooses. Dispatches messages until
     /// the menu closes.
-    pub fn open_menu(&self, state: MenuState, sink: &EventSink) {
+    pub fn open_menu(&self, state: &MenuState, sink: &EventSink) {
         match self.show_menu(state) {
             Some(MenuAction::ToggleHidden) => sink.send(Event::ToggleHidden),
             Some(MenuAction::SetAutostart(on)) => match set_autostart(on) {
                 Ok(()) => log::solved("Mengatur autostart"),
                 Err(error) => log::failed("Mengatur autostart", error),
             },
-            Some(MenuAction::SetFormat24h(format_24h)) => {
-                sink.send(Event::SetFormat24h(format_24h));
-                save(format_24h, state.city);
-            }
-            Some(MenuAction::SetCity(city)) => {
-                sink.send(Event::SetCity(city));
-                save(state.format_24h, city);
-            }
+            Some(MenuAction::Configure(config)) => sink.send(Event::Configure(config)),
             Some(MenuAction::Quit) => {
                 // SAFETY: the window belongs to this thread.
                 let _ = unsafe { DestroyWindow(self.hwnd) };
@@ -200,13 +211,13 @@ impl Tray {
 
     /// Shows the menu at the mouse pointer and waits until it closes. Dispatches
     /// messages meanwhile.
-    pub fn show_menu(&self, state: MenuState) -> Option<MenuAction> {
+    pub fn show_menu(&self, state: &MenuState) -> Option<MenuAction> {
         let id = log::checked("Membuka menu", self.try_show_menu(state))?;
         action(id, state)
     }
 
     /// The id of the chosen item, or 0.
-    fn try_show_menu(&self, state: MenuState) -> Result<i32> {
+    fn try_show_menu(&self, state: &MenuState) -> Result<i32> {
         // SAFETY: plain calls; the menu and `owner` are destroyed at the end.
         unsafe {
             let mut at = POINT::default();
@@ -234,14 +245,6 @@ impl Tray {
             let _ = PostMessageW(Some(self.hwnd), WM_NULL, WPARAM(0), LPARAM(0));
             id
         }
-    }
-}
-
-fn save(format_24h: bool, city: Option<&City>) {
-    let city = city.map(|city| city.name.to_owned());
-    match config::save(&config::dir(), &Config { format_24h, city }) {
-        Ok(()) => log::solved("Menyimpan pengaturan"),
-        Err(error) => log::failed("Menyimpan pengaturan", error),
     }
 }
 
@@ -293,36 +296,60 @@ fn checked(on: bool) -> MENU_ITEM_FLAGS {
     if on { MF_CHECKED } else { MF_STRING }
 }
 
-/// Appends the submenu with the cities to `menu`.
-unsafe fn add_cities(menu: HMENU, chosen: Option<&City>) -> Result<()> {
+/// Appends a submenu with `items`: flags, id and text. No text makes a line.
+unsafe fn add_submenu(
+    menu: HMENU,
+    flags: MENU_ITEM_FLAGS,
+    title: PCWSTR,
+    items: impl IntoIterator<Item = (MENU_ITEM_FLAGS, i32, Option<HSTRING>)>,
+) -> Result<()> {
     // SAFETY: the texts outlive the calls. `menu` owns the submenu once it is in it.
     unsafe {
-        let cities = CreatePopupMenu()?;
-        let filled = AppendMenuW(
-            cities,
-            checked(chosen.is_none()),
-            NO_CITY as usize,
-            w!("Mati"),
-        )
-        .and_then(|()| AppendMenuW(cities, MF_SEPARATOR, 0, None))
-        .and_then(|()| {
-            CITIES
-                .iter()
-                .zip(FIRST_CITY as usize..)
-                .try_for_each(|(city, id)| {
-                    let flags = checked(chosen == Some(city));
-                    AppendMenuW(cities, flags, id, &HSTRING::from(city.name))
-                })
-        })
-        .and_then(|()| AppendMenuW(menu, MF_POPUP, cities.0 as usize, w!("Jadwal shalat")));
+        let submenu = CreatePopupMenu()?;
+        let filled = items
+            .into_iter()
+            .try_for_each(|(flags, id, text)| match text {
+                Some(text) => AppendMenuW(submenu, flags, id as usize, &text),
+                None => AppendMenuW(submenu, MF_SEPARATOR, 0, None),
+            })
+            .and_then(|()| AppendMenuW(menu, MF_POPUP | flags, submenu.0 as usize, title));
         if filled.is_err() {
-            let _ = DestroyMenu(cities);
+            let _ = DestroyMenu(submenu);
         }
         filled
     }
 }
 
-unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
+/// Appends the submenus with the cities and the reminders to `menu`.
+unsafe fn add_prayer_menus(menu: HMENU, config: &Config) -> Result<()> {
+    let line = (MF_SEPARATOR, 0, None);
+    let city = config.city.as_deref();
+    let off = (checked(city.is_none()), NO_CITY, Some("Mati".into()));
+    let cities = CITIES.iter().zip(FIRST_CITY..).map(|(item, id)| {
+        let flags = checked(city == Some(item.name));
+        (flags, id, Some(item.name.into()))
+    });
+    let reminders = REMINDERS.iter().zip(FIRST_REMINDER..).map(|(item, id)| {
+        // SAFETY: the text is static.
+        let text = unsafe { item.1.to_hstring() };
+        (checked(config.reminder_minutes == item.0), id, Some(text))
+    });
+    let sound = (
+        checked(config.prayer_sound),
+        PRAYER_SOUND,
+        Some("Bunyi".into()),
+    );
+    let usable = if city.is_some() { MF_STRING } else { MF_GRAYED };
+    // SAFETY: the titles are static.
+    unsafe {
+        let cities = [off, line.clone()].into_iter().chain(cities);
+        add_submenu(menu, MF_STRING, w!("Jadwal shalat"), cities)?;
+        let reminders = reminders.chain([line, sound]);
+        add_submenu(menu, usable, w!("Pengingat shalat"), reminders)
+    }
+}
+
+unsafe fn track_menu(owner: HWND, at: POINT, state: &MenuState) -> Result<i32> {
     let toggle = if state.hidden {
         w!("Tampilkan")
     } else {
@@ -337,8 +364,15 @@ unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
                 let text = w!("Jalankan saat Windows menyala");
                 add(checked(state.autostart), AUTOSTART, text)
             })
-            .and_then(|()| add(checked(state.format_24h), FORMAT_24H, w!("Format 24 jam")))
-            .and_then(|()| add_cities(menu, state.city))
+            .and_then(|()| {
+                let text = w!("Format 24 jam");
+                add(checked(state.config.format_24h), FORMAT_24H, text)
+            })
+            .and_then(|()| {
+                let text = w!("Tampilkan CPU dan RAM");
+                add(checked(state.config.show_stats), STATS, text)
+            })
+            .and_then(|()| add_prayer_menus(menu, &state.config))
             .and_then(|()| add(MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|()| add(MF_STRING, QUIT, w!("Keluar")))
             .and_then(|()| {
@@ -505,17 +539,30 @@ mod tests {
             let state = MenuState {
                 hidden: on,
                 autostart: on,
-                format_24h: on,
-                city: None,
+                config: Config {
+                    format_24h: on,
+                    show_stats: on,
+                    prayer_sound: on,
+                    ..Config::default()
+                },
             };
-            let act = |id| action(id, state);
+            let act = |id| action(id, &state);
+            let config = |id| match act(id) {
+                Some(MenuAction::Configure(config)) => config,
+                other => panic!("{other:?}"),
+            };
             assert_eq!(act(TOGGLE_HIDDEN), Some(MenuAction::ToggleHidden));
             assert_eq!(act(AUTOSTART), Some(MenuAction::SetAutostart(!on)));
-            assert_eq!(act(FORMAT_24H), Some(MenuAction::SetFormat24h(!on)));
+            assert_eq!(config(FORMAT_24H).format_24h, !on);
+            assert_eq!(config(STATS).show_stats, !on);
+            assert_eq!(config(PRAYER_SOUND).prayer_sound, !on);
+            assert_eq!(config(FIRST_REMINDER).reminder_minutes, 0);
+            assert_eq!(config(FIRST_REMINDER + 4).reminder_minutes, 30);
+            assert_eq!(act(FIRST_REMINDER + 5), None);
             assert_eq!(act(QUIT), Some(MenuAction::Quit));
-            assert_eq!(act(NO_CITY), Some(MenuAction::SetCity(None)));
+            assert_eq!(config(NO_CITY).city, None);
             let last = FIRST_CITY + CITIES.len() as i32 - 1;
-            assert_eq!(act(last), Some(MenuAction::SetCity(CITIES.last())));
+            assert_eq!(config(last).city.as_deref(), Some("Yogyakarta"));
             assert_eq!(act(last + 1), None);
             assert_eq!(act(0), None);
         }
@@ -533,13 +580,24 @@ mod tests {
         // SAFETY: the menu is created, queried and destroyed here.
         unsafe {
             let menu = CreatePopupMenu().unwrap();
-            add_cities(menu, crate::prayer::find_city("Medan")).unwrap();
+            let config = Config {
+                city: Some("Medan".into()),
+                ..Config::default()
+            };
+            add_prayer_menus(menu, &config).unwrap();
             let cities = GetSubMenu(menu, 0);
             assert_eq!(GetMenuItemCount(Some(cities)), CITIES.len() as i32 + 2);
             let is_checked =
                 |id: i32| GetMenuState(cities, id as u32, MF_BYCOMMAND) & MF_CHECKED.0 != 0;
             assert!(is_checked(id("Medan")));
             assert!(!is_checked(id("Ambon")) && !is_checked(NO_CITY));
+            let reminders = GetSubMenu(menu, 1);
+            assert_eq!(
+                GetMenuItemCount(Some(reminders)),
+                REMINDERS.len() as i32 + 2
+            );
+            let flags = GetMenuState(reminders, FIRST_REMINDER as u32 + 2, MF_BYCOMMAND);
+            assert!(flags & MF_CHECKED.0 != 0);
             DestroyMenu(menu).unwrap();
         }
     }

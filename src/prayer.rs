@@ -166,10 +166,24 @@ pub fn next(city: &City, now: Moment) -> (Prayer, u32) {
         .unwrap_or_else(|| times(city, now.day + 1, now.utc_offset)[0])
 }
 
-/// Minutes until the next prayer begins or the day ends, whichever is first.
-pub fn minutes_to_change(city: &City, now: Moment) -> u32 {
+/// The next prayer if it begins within `lead` minutes, and the minutes until then.
+pub fn soon(city: &City, now: Moment, lead: u32) -> Option<(Prayer, u32)> {
+    let (prayer, at) = next(city, now);
+    let left = at.checked_sub(now.minute)?;
+    (left <= lead).then_some((prayer, left))
+}
+
+/// Minutes until the next prayer begins, or comes within `lead` minutes, or the day
+/// ends, whichever is first.
+pub fn minutes_to_change(city: &City, now: Moment, lead: u32) -> u32 {
     let (_, at) = next(city, now);
-    let end = if at > now.minute { at } else { DAY_MINUTES };
+    let end = if at <= now.minute {
+        DAY_MINUTES
+    } else if at.saturating_sub(lead) > now.minute {
+        at - lead
+    } else {
+        at
+    };
     end - now.minute
 }
 
@@ -232,7 +246,13 @@ mod tests {
         let [subuh, .., isya] = times(city, day, 420).map(|(_, at)| at);
         let clock = |minute: u32| at(day, minute / 60, minute % 60);
         assert_eq!(next(city, clock(0)), (Prayer::Subuh, subuh));
-        assert_eq!(minutes_to_change(city, clock(0)), subuh);
+        assert_eq!(minutes_to_change(city, clock(0), 0), subuh);
+        assert_eq!(minutes_to_change(city, clock(0), 10), subuh - 10);
+        assert_eq!(minutes_to_change(city, clock(subuh - 10), 10), 10);
+        assert_eq!(soon(city, clock(subuh - 11), 10), None);
+        assert_eq!(soon(city, clock(subuh - 10), 10), Some((Prayer::Subuh, 10)));
+        assert_eq!(soon(city, clock(subuh), 10), None);
+        assert_eq!(soon(city, clock(isya), 10), None);
         assert_eq!(current(city, clock(subuh - 1)), None);
         assert_eq!(current(city, clock(subuh)), Some(Prayer::Subuh));
         assert_eq!(current(city, clock(subuh + 9)), Some(Prayer::Subuh));
@@ -240,8 +260,8 @@ mod tests {
         assert_eq!(next(city, clock(subuh)).0, Prayer::Dzuhur);
         // After Isya comes the Subuh of tomorrow, and first the end of the day.
         assert_eq!(next(city, clock(isya)).0, Prayer::Subuh);
-        assert_eq!(minutes_to_change(city, clock(isya)), 1440 - isya);
-        assert_eq!(minutes_to_change(city, clock(1439)), 1);
+        assert_eq!(minutes_to_change(city, clock(isya), 10), 1440 - isya);
+        assert_eq!(minutes_to_change(city, clock(1439), 10), 1);
     }
 
     #[test]

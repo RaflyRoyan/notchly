@@ -16,6 +16,13 @@ pub struct Config {
     pub format_24h: bool,
     /// The city for the prayer times; without one they are off.
     pub city: Option<String>,
+    /// How long before a prayer to remind; 0 for only when it begins.
+    pub reminder_minutes: u32,
+    pub prayer_sound: bool,
+    /// CPU and memory use on the closed pill.
+    pub show_stats: bool,
+    /// Length of the last timer that was started; without one it is a Pomodoro.
+    pub timer_minutes: Option<u32>,
 }
 
 impl Default for Config {
@@ -23,6 +30,10 @@ impl Default for Config {
         Self {
             format_24h: true,
             city: None,
+            reminder_minutes: 10,
+            prayer_sound: true,
+            show_stats: true,
+            timer_minutes: None,
         }
     }
 }
@@ -85,8 +96,15 @@ mod tests {
     #[test]
     fn round_trip() {
         let dir = folder("round-trip");
-        for (format_24h, city) in [(false, Some("Banda Aceh".into())), (true, None)] {
-            let config = Config { format_24h, city };
+        let changed = Config {
+            format_24h: false,
+            city: Some("Banda Aceh".into()),
+            reminder_minutes: 0,
+            prayer_sound: false,
+            show_stats: false,
+            timer_minutes: Some(45),
+        };
+        for config in [changed, Config::default()] {
             save(&dir, &config).unwrap();
             assert_eq!(load(&dir), config);
         }

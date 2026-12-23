@@ -15,7 +15,7 @@ fn main() {
     }
     let dir = config::dir();
     log::start(dir.clone());
-    let window = match Window::open(&config::load(&dir)) {
+    let window = match Window::open(config::load(&dir)) {
         Ok(window) => window,
         Err(error) => return report(error),
     };

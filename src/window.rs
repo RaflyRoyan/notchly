@@ -44,13 +44,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, Error, Result, w};
 
-use crate::config::Config;
+use crate::config::{self, Config};
 pub use crate::fullscreen::is_fullscreen;
 use crate::fullscreen::{Recheck, Watcher};
 use crate::log;
 use crate::prayer::{self, Moment};
 use crate::render::Renderer;
 use crate::state::{App, Effect, Event};
+use crate::stats::Sampler;
 use crate::tray::{self, MenuState, Tray, WM_MENU};
 use crate::ui::{self, Hit, Reveal, Wake, to_px};
 
@@ -58,6 +59,8 @@ const WM_EVENTS: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
 /// How long the pill stays open after a timer finishes or a prayer begins.
 const ANNOUNCEMENT: Duration = Duration::from_secs(5);
+/// Time between two readings of the CPU and memory use.
+const SAMPLE_INTERVAL: Duration = Duration::from_secs(2);
 /// Wait before trying again to set up graphics.
 const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
@@ -137,8 +140,7 @@ impl Window {
     /// Creates and shows the pill. Renders in software (WARP) to stay within the
     /// RAM limit; `--hardware` on the command line uses the GPU. See
     /// `docs/measurements.md`.
-    pub fn open(config: &Config) -> Result<Window> {
-        let city = config.city.as_deref().and_then(prayer::find_city);
+    pub fn open(config: Config) -> Result<Window> {
         let warp = !std::env::args_os().any(|arg| arg == "--hardware");
 
         // SAFETY: plain Win32 calls on the UI thread; every pointer passed refers
@@ -192,11 +194,13 @@ impl Window {
                 recheck: Recheck::default(),
                 events: receiver,
                 outside: Box::new(|_| {}),
-                app: App::new(config.format_24h, city),
+                app: App::new(config),
                 reveal: Reveal::new(animate.as_bool()),
                 shown: false,
                 size: None,
                 second: None,
+                sampler: Sampler::default(),
+                sample_at: Duration::ZERO,
                 retry: None,
                 drawn: 0.0,
                 dirty: true,
@@ -344,11 +348,10 @@ fn open_menu(sink: &EventSink) {
     let state = MenuState {
         hidden: ui.app.hidden(),
         autostart: tray::autostart(),
-        format_24h: ui.app.format_24h(),
-        city: ui.app.city(),
+        config: ui.app.config().clone(),
     };
     UI.set(Some(ui));
-    with_tray(|tray| tray.open_menu(state, sink));
+    with_tray(|tray| tray.open_menu(&state, sink));
 }
 
 /// `None` without a tray.
@@ -443,6 +446,9 @@ struct Ui {
     size: Option<(f32, f32)>,
     /// Seconds left at the last tick of a running timer.
     second: Option<u64>,
+    sampler: Sampler,
+    /// When to read the CPU and memory use, while they show.
+    sample_at: Duration,
     /// When to redraw after the renderer failed.
     retry: Option<Duration>,
     /// Progress of the last frame.
@@ -536,7 +542,11 @@ impl Ui {
             Input::Wheel(notches) => {
                 // During a drag the pointer decides.
                 if !self.dragging {
-                    self.apply(Event::Scroll(notches), now);
+                    let event = match self.control(now) {
+                        Some(Hit::TimerPreset) => Event::ScrollTimer(notches),
+                        _ => Event::Scroll(notches),
+                    };
+                    self.apply(event, now);
                 }
             }
             Input::CaptureLost => {
@@ -568,10 +578,24 @@ impl Ui {
         // SAFETY: no arguments.
         let utc = unsafe { GetSystemTime() };
         self.apply(Event::Time(moment(time, &utc)), now);
+        if self.shows_stats() && self.sample_at <= now {
+            self.sample_at = now + SAMPLE_INTERVAL;
+            if let Some(Some(stats)) = log::checked("Membaca CPU dan RAM", self.sampler.sample()) {
+                self.apply(Event::Stats(stats), now);
+            }
+        }
         if self.retry.is_some_and(|at| at <= now) {
             self.retry = None;
             self.dirty = true;
         }
+    }
+
+    fn shows_stats(&self) -> bool {
+        self.app.visible() && self.app.config().show_stats
+    }
+
+    fn closed_size(&self) -> (f32, f32) {
+        ui::closed_size(self.app.config().show_stats)
     }
 
     fn apply(&mut self, event: Event, now: Duration) {
@@ -586,10 +610,17 @@ impl Ui {
             Effect::Redraw => self.dirty = true,
             // `update` follows `App::visible`.
             Effect::Visibility => {}
-            Effect::TimerFinished | Effect::PrayerBegan => {
-                // SAFETY: the alias is a static string.
-                let _ =
-                    unsafe { PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC) };
+            Effect::SaveSettings => {
+                let saved = config::save(&config::dir(), self.app.config());
+                log::checked("Menyimpan pengaturan", saved);
+            }
+            Effect::TimerFinished | Effect::PrayerReminder { .. } => {
+                if effect != (Effect::PrayerReminder { sound: false }) {
+                    // SAFETY: the alias is a static string.
+                    let _ = unsafe {
+                        PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC)
+                    };
+                }
                 if self.app.visible() {
                     self.reveal.open_for(now, ANNOUNCEMENT);
                 }
@@ -626,7 +657,7 @@ impl Ui {
         let size = if progress > 0.0 || wake == Wake::Frame {
             ui::EXPANDED
         } else {
-            ui::COLLAPSED
+            self.closed_size()
         };
         let resized = self.size != Some(size);
         if resized {
@@ -661,7 +692,10 @@ impl Ui {
             });
         }
         let retry = self.retry.map(|at| at.saturating_sub(now));
-        for delay in [recheck, retry].into_iter().flatten() {
+        let sample = self
+            .shows_stats()
+            .then(|| self.sample_at.saturating_sub(now));
+        for delay in [recheck, retry, sample].into_iter().flatten() {
             next = next.min(delay);
         }
         self.wake_in(Some(next));
@@ -780,7 +814,7 @@ impl Ui {
     /// Converts client pixels to a position like `pointer`.
     fn to_pill(&self, x: i32, y: i32) -> (f32, f32) {
         let scale = 96.0 / self.screen.dpi as f32;
-        let width = self.size.unwrap_or(ui::COLLAPSED).0;
+        let width = self.size.unwrap_or_else(|| self.closed_size()).0;
         (x as f32 * scale - width / 2.0, y as f32 * scale)
     }
 
@@ -810,7 +844,7 @@ impl Ui {
     /// Tells `Reveal` whether the pointer is on the pill. The window is larger
     /// than the pill during the animation.
     fn hover(&mut self, now: Duration) {
-        let (width, height) = ui::pill_size(self.reveal.progress(now));
+        let (width, height) = ui::pill_size(self.closed_size(), self.reveal.progress(now));
         let inside = self
             .pointer
             .is_some_and(|(x, y)| x.abs() <= width / 2.0 && (0.0..height).contains(&y));

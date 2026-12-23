@@ -6,6 +6,7 @@ pub mod media;
 pub mod prayer;
 pub mod render;
 pub mod state;
+pub mod stats;
 pub mod timer;
 pub mod tray;
 pub mod ui;

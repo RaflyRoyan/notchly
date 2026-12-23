@@ -253,7 +253,8 @@ impl Renderer {
     /// presented frame arrives later and would make the pill jump.
     pub fn draw(&mut self, scene: &Scene, progress: f32, window_width: f32) -> Result<()> {
         self.update_cover(scene.cover.as_ref());
-        let (width, height) = ui::pill_size(progress);
+        let closed_size = ui::closed_size(scene.stats.is_some());
+        let (width, height) = ui::pill_size(closed_size, progress);
         let margin = |width: f32| to_px((ui::EXPANDED.0 - width) / 2.0, self.dpi) as f32;
         // On whole pixels, for sharp edges.
         let snap = |dip: f32| to_px(dip, self.dpi) as f32 * 96.0 / self.dpi as f32;
@@ -310,7 +311,7 @@ impl Renderer {
         }
     }
 
-    /// Clock on the left; time left or a music icon on the right.
+    /// Clock on the left; CPU and memory use in the middle; time left or a music icon on the right.
     fn draw_closed(&self, scene: &Scene, pill: &D2D_RECT_F, opacity: f32) {
         let area = D2D_RECT_F {
             left: pill.left + 14.0,
@@ -321,6 +322,9 @@ impl Renderer {
         let paint = |color| Paint { color, opacity };
         let title = &self.fonts.title;
         self.text(&scene.clock, title, LEADING, &area, paint(WHITE));
+        if let Some(stats) = &scene.stats {
+            self.text(stats, &self.fonts.body, CENTER, &area, paint(MUTED));
+        }
         if scene.timer_active {
             let left = scene.timer_label.rsplit(' ').next().unwrap_or_default();
             let color = if scene.timer_running { ACCENT } else { MUTED };
@@ -379,7 +383,7 @@ impl Renderer {
             &at(ui::CLOCK),
             paint(WHITE),
         );
-        let color = if scene.prayer_now { ACCENT } else { MUTED };
+        let color = if scene.prayer_due { ACCENT } else { MUTED };
         let area = at(ui::PRAYER);
         self.text(&scene.prayer, &fonts.body, TRAILING, &area, paint(color));
         button(icon::PREV, ui::PREV, scene.can_prev);

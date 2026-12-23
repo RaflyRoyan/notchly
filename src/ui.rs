@@ -22,6 +22,8 @@ impl Rect {
 }
 
 pub const COLLAPSED: (f32, f32) = (200.0, 32.0);
+/// Closed, with the CPU and memory use.
+const COLLAPSED_STATS: (f32, f32) = (300.0, 32.0);
 pub const EXPANDED: (f32, f32) = (420.0, 150.0);
 
 pub const COVER: Rect = Rect::new(12.0, 12.0, 64.0, 64.0);
@@ -42,10 +44,15 @@ pub const TIMER_RESET: Rect = Rect::new(372.0, 108.0, 28.0, 28.0);
 /// Distance from each end of `SLIDER` to the end of its track.
 pub const SLIDER_INSET: f32 = 6.0;
 
+/// Size of the closed pill.
+pub fn closed_size(stats: bool) -> (f32, f32) {
+    if stats { COLLAPSED_STATS } else { COLLAPSED }
+}
+
 /// Size of the pill while it opens or closes.
-pub fn pill_size(progress: f32) -> (f32, f32) {
+pub fn pill_size(closed: (f32, f32), progress: f32) -> (f32, f32) {
     let mix = |from: f32, to: f32| from + (to - from) * progress;
-    (mix(COLLAPSED.0, EXPANDED.0), mix(COLLAPSED.1, EXPANDED.1))
+    (mix(closed.0, EXPANDED.0), mix(closed.1, EXPANDED.1))
 }
 
 /// Radius of the bottom corners while the pill opens or closes.
@@ -282,9 +289,11 @@ mod tests {
 
     #[test]
     fn pill_grows_between_both_sizes() {
-        assert_eq!(pill_size(0.0), COLLAPSED);
-        assert_eq!(pill_size(0.5), (310.0, 91.0));
-        assert_eq!(pill_size(1.0), EXPANDED);
+        for closed in [closed_size(false), closed_size(true)] {
+            assert_eq!(pill_size(closed, 0.0), closed);
+            assert_eq!(pill_size(closed, 1.0), EXPANDED);
+        }
+        assert_eq!(pill_size(COLLAPSED, 0.5), (310.0, 91.0));
     }
 
     #[test]

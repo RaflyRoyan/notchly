@@ -4,6 +4,7 @@ use std::time::Duration;
 
 const FOCUS_MINUTES: u32 = 25;
 const BREAK_MINUTES: u32 = 5;
+const MAX_MINUTES: u32 = 180;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Preset {
@@ -46,13 +47,17 @@ pub struct Timer {
 
 impl Default for Timer {
     fn default() -> Self {
-        Self::new()
+        Self::new(None)
     }
 }
 
 impl Timer {
-    pub fn new() -> Self {
-        Self::start_of(Preset::Pomodoro)
+    /// A simple timer of this many minutes, or else a Pomodoro.
+    pub fn new(minutes: Option<u32>) -> Self {
+        Self::start_of(match minutes {
+            Some(n) => Preset::Minutes(n.clamp(1, MAX_MINUTES)),
+            None => Preset::Pomodoro,
+        })
     }
 
     fn start_of(preset: Preset) -> Self {
@@ -75,12 +80,30 @@ impl Timer {
         }
         let next = match self.preset {
             Preset::Pomodoro => Preset::Minutes(5),
-            Preset::Minutes(5) => Preset::Minutes(10),
-            Preset::Minutes(10) => Preset::Minutes(15),
-            Preset::Minutes(15) => Preset::Minutes(30),
-            Preset::Minutes(_) => Preset::Pomodoro,
+            // Also from a length set with `adjust`.
+            Preset::Minutes(now) => [10, 15, 30]
+                .into_iter()
+                .find(|n| *n > now)
+                .map_or(Preset::Pomodoro, Preset::Minutes),
         };
         *self = Self::start_of(next);
+    }
+
+    /// Makes it a simple timer that is `by` minutes longer. Only takes effect while
+    /// idle.
+    pub fn adjust(&mut self, by: i32) {
+        if self.status == Status::Idle {
+            let minutes = self.minutes().unwrap_or(FOCUS_MINUTES);
+            *self = Self::new(Some(minutes.saturating_add_signed(by)));
+        }
+    }
+
+    /// What `new` needs to make this timer.
+    pub fn minutes(&self) -> Option<u32> {
+        match self.preset {
+            Preset::Pomodoro => None,
+            Preset::Minutes(n) => Some(n),
+        }
     }
 
     pub fn toggle(&mut self, now: Duration) {
@@ -144,7 +167,7 @@ mod tests {
 
     #[test]
     fn pomodoro_waits_before_next_phase() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         t.toggle(m(0));
         assert!(!t.tick(m(24)));
         assert!(t.tick(m(25)));
@@ -157,7 +180,7 @@ mod tests {
 
     #[test]
     fn pause_keeps_remaining() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         t.toggle(m(0));
         t.toggle(m(10));
         t.next_preset();
@@ -169,7 +192,7 @@ mod tests {
 
     #[test]
     fn long_sleep_finishes_once() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         t.toggle(m(0));
         assert!(t.tick(m(500)));
         assert!(!t.tick(m(501)));
@@ -177,7 +200,7 @@ mod tests {
 
     #[test]
     fn presets_cycle_only_when_idle() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         for n in [5, 10, 15, 30] {
             t.next_preset();
             assert_eq!(t.preset(), Preset::Minutes(n));
@@ -191,8 +214,30 @@ mod tests {
     }
 
     #[test]
+    fn length_can_be_adjusted_while_idle() {
+        let mut t = Timer::new(None);
+        t.adjust(2);
+        assert_eq!((t.minutes(), t.phase()), (Some(27), Phase::Simple));
+        assert_eq!(t.remaining(m(0)), m(27));
+        t.next_preset();
+        assert_eq!(t.minutes(), Some(30));
+        t.adjust(999);
+        assert_eq!(t.minutes(), Some(180));
+        t.next_preset();
+        assert_eq!(t.minutes(), None);
+        t.adjust(-999);
+        assert_eq!(t.minutes(), Some(1));
+        t.next_preset();
+        assert_eq!(t.minutes(), Some(10));
+        t.toggle(m(0));
+        t.adjust(1);
+        assert_eq!(t.minutes(), Some(10));
+        assert_eq!(Timer::new(Some(0)).minutes(), Some(1));
+    }
+
+    #[test]
     fn reset_during_break_returns_to_focus() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         t.toggle(m(0));
         assert!(t.tick(m(25)));
         t.toggle(m(30));
@@ -204,7 +249,7 @@ mod tests {
 
     #[test]
     fn simple_timer_returns_to_full_duration() {
-        let mut t = Timer::new();
+        let mut t = Timer::new(None);
         t.next_preset();
         assert_eq!((t.phase(), t.remaining(m(0))), (Phase::Simple, m(5)));
         t.toggle(m(0));

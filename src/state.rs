@@ -4,7 +4,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::config::Config;
 use crate::prayer::{self, City, Moment, Prayer};
+use crate::stats::Stats;
 use crate::timer::{Phase, Status, Timer};
 use crate::ui::{Hit, format_clock};
 
@@ -49,6 +51,9 @@ pub enum Event {
     Click(Hit),
     /// The mouse wheel was turned up by this many notches.
     Scroll(f32),
+    /// The same, over the timer label.
+    ScrollTimer(f32),
+    Stats(Stats),
     /// The local time, at least once per minute.
     Time(Moment),
     Tick,
@@ -56,9 +61,8 @@ pub enum Event {
     Resumed,
     Fullscreen(bool),
     ToggleHidden,
-    SetFormat24h(bool),
-    /// The city for the prayer times, or none to turn them off.
-    SetCity(Option<&'static City>),
+    /// New settings from the menu. `timer_minutes` is ignored.
+    Configure(Config),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,7 +76,12 @@ pub enum Effect {
     SetMute(bool),
     RebindVolume,
     TimerFinished,
-    PrayerBegan,
+    /// A prayer begins, now or soon.
+    PrayerReminder {
+        sound: bool,
+    },
+    /// `config()` changed.
+    SaveSettings,
 }
 
 /// Volume per notch of the mouse wheel, as on the taskbar.
@@ -97,30 +106,46 @@ pub struct Scene {
     pub can_reset: bool,
     /// The prayer that just began or the next one. Empty without a city.
     pub prayer: String,
-    pub prayer_now: bool,
+    /// It just began or begins soon.
+    pub prayer_due: bool,
+    /// CPU and memory use, if they are turned on.
+    pub stats: Option<String>,
+}
+
+/// A prayer to remind of.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Due {
+    Soon(Prayer),
+    Now(Prayer),
 }
 
 pub struct App {
-    format_24h: bool,
-    city: Option<&'static City>,
+    config: Config,
     /// `None` until the first `Event::Time`.
     time: Option<Moment>,
     media: Option<MediaInfo>,
     volume: Option<VolumeInfo>,
     timer: Timer,
+    /// Part of a notch that `ScrollTimer` has not used yet.
+    timer_scroll: f32,
+    stats: Option<Stats>,
     fullscreen: bool,
     hidden: bool,
 }
 
 impl App {
-    pub fn new(format_24h: bool, city: Option<&'static City>) -> Self {
+    pub fn new(mut config: Config) -> Self {
+        // As the menu spells it; it may have been typed by hand.
+        let city = config.city.as_deref().and_then(prayer::find_city);
+        config.city = city.map(|city| city.name.to_owned());
         Self {
-            format_24h,
-            city,
             time: None,
             media: None,
             volume: None,
-            timer: Timer::new(),
+            timer: Timer::new(config.timer_minutes),
+            timer_scroll: 0.0,
+            stats: None,
+            config,
             fullscreen: false,
             hidden: false,
         }
@@ -131,8 +156,16 @@ impl App {
         match event {
             Event::Media(media) => return redraw_if(replace(&mut self.media, media)),
             Event::Volume(volume) => return redraw_if(replace(&mut self.volume, volume)),
-            Event::SetFormat24h(h24) => return redraw_if(replace(&mut self.format_24h, h24)),
-            Event::SetCity(city) => return redraw_if(replace(&mut self.city, city)),
+            Event::Stats(stats) => return redraw_if(replace(&mut self.stats, Some(stats))),
+            Event::Configure(mut config) => {
+                config.timer_minutes = self.config.timer_minutes;
+                return if replace(&mut self.config, config) {
+                    vec![Effect::SaveSettings, Effect::Redraw]
+                } else {
+                    vec![]
+                };
+            }
+            Event::ScrollTimer(notches) => return self.scroll_timer(notches),
             Event::Time(time) => return self.set_time(time),
             Event::DefaultDeviceChanged => return vec![Effect::RebindVolume],
             Event::Click(hit) => return self.click(hit, now),
@@ -171,17 +204,18 @@ impl App {
         self.hidden
     }
 
-    pub fn format_24h(&self) -> bool {
-        self.format_24h
+    pub fn config(&self) -> &Config {
+        &self.config
     }
 
-    pub fn city(&self) -> Option<&'static City> {
-        self.city
+    fn city(&self) -> Option<&'static City> {
+        prayer::find_city(self.config.city.as_deref()?)
     }
 
     /// Minutes until `Event::Time` can matter while the pill is hidden.
     pub fn minutes_to_prayer(&self) -> Option<u32> {
-        Some(prayer::minutes_to_change(self.city?, self.time?))
+        let lead = self.config.reminder_minutes;
+        Some(prayer::minutes_to_change(self.city()?, self.time?, lead))
     }
 
     /// Time left while the timer runs.
@@ -191,16 +225,23 @@ impl App {
 
     pub fn scene(&self, now: Duration) -> Scene {
         let time = self.time.unwrap_or_default();
-        let clock = |minute: u32| format_clock(minute / 60, minute % 60, self.format_24h);
-        let prayer_now = self.current_prayer();
-        let prayer = match (prayer_now, self.city) {
-            (Some(prayer), _) => format!("Waktu {}", prayer.name()),
-            (None, Some(city)) => {
+        let clock = |minute: u32| format_clock(minute / 60, minute % 60, self.config.format_24h);
+        let due = self.prayer_due();
+        let prayer = match (due, self.city()) {
+            (Some(Due::Now(prayer)), _) => format!("Waktu {}", prayer.name()),
+            (_, Some(city)) => {
                 let (prayer, at) = prayer::next(city, time);
-                format!("{} {}", prayer.name(), clock(at))
+                match due {
+                    Some(_) => format!("{} {} menit lagi", prayer.name(), at - time.minute),
+                    None => format!("{} {}", prayer.name(), clock(at)),
+                }
             }
-            (None, None) => String::new(),
+            _ => String::new(),
         };
+        let stats = self.config.show_stats.then(|| match self.stats {
+            Some(Stats { cpu, ram }) => format!("CPU {cpu}%   RAM {ram}%"),
+            None => "CPU {2013}   RAM {2013}".to_owned(),
+        });
         let media = self.media.as_ref();
         let title = match media {
             None => "Tidak ada musik",
@@ -230,24 +271,30 @@ impl App {
             timer_active: status != Status::Idle,
             can_reset: self.can_reset(),
             prayer,
-            prayer_now: prayer_now.is_some(),
+            prayer_due: due.is_some(),
+            stats,
         }
     }
 
-    fn current_prayer(&self) -> Option<Prayer> {
-        prayer::current(self.city?, self.time?)
+    fn prayer_due(&self) -> Option<Due> {
+        let (city, time) = (self.city()?, self.time?);
+        let soon = || prayer::soon(city, time, self.config.reminder_minutes);
+        prayer::current(city, time)
+            .map(Due::Now)
+            .or_else(|| soon().map(|(prayer, _)| Due::Soon(prayer)))
     }
 
     fn set_time(&mut self, time: Moment) -> Vec<Effect> {
-        let before = self.time.map(|old| (old.day, self.current_prayer()));
+        let before = self.time.map(|old| (old.day, self.prayer_due()));
         if !replace(&mut self.time, Some(time)) {
             return vec![];
         }
-        let current = self.current_prayer();
-        // Not at the start: the prayer did not begin just then.
-        let began = before.is_some_and(|before| before != (time.day, current));
-        if began && current.is_some() {
-            vec![Effect::PrayerBegan, Effect::Redraw]
+        let due = self.prayer_due();
+        // Not at the start: the prayer did not fall due just then.
+        let new = before.is_some_and(|before| before != (time.day, due));
+        if new && due.is_some() {
+            let sound = self.config.prayer_sound;
+            vec![Effect::PrayerReminder { sound }, Effect::Redraw]
         } else {
             vec![Effect::Redraw]
         }
@@ -297,6 +344,21 @@ impl App {
         }
     }
 
+    /// Changes the length by one minute per notch.
+    fn scroll_timer(&mut self, notches: f32) -> Vec<Effect> {
+        if self.timer.status() != Status::Idle {
+            return vec![];
+        }
+        self.timer_scroll += notches;
+        let minutes = self.timer_scroll.trunc();
+        self.timer_scroll -= minutes;
+        let before = self.timer.minutes();
+        if minutes != 0.0 {
+            self.timer.adjust(minutes as i32);
+        }
+        redraw_if(self.timer.minutes() != before)
+    }
+
     fn timer_click(&mut self, hit: Hit, now: Duration) -> Vec<Effect> {
         // A click that arrives after the deadline was aimed at a stale timer.
         if let Some(finished) = self.finish_timer(now) {
@@ -309,7 +371,14 @@ impl App {
             Hit::TimerReset if self.can_reset() => self.timer.reset(),
             _ => return vec![],
         }
-        vec![Effect::Redraw]
+        let mut effects = vec![Effect::Redraw];
+        let minutes = self.timer.minutes();
+        if self.timer.status() == Status::Running
+            && replace(&mut self.config.timer_minutes, minutes)
+        {
+            effects.push(Effect::SaveSettings);
+        }
+        effects
     }
 
     /// The effects of the timer finishing, if it does so now.
@@ -371,13 +440,24 @@ mod tests {
         })
     }
 
+    fn app() -> App {
+        App::new(Config::default())
+    }
+
+    fn surabaya() -> Config {
+        Config {
+            city: Some("Surabaya".into()),
+            ..Config::default()
+        }
+    }
+
     fn scene(app: &App) -> Scene {
         app.scene(m(0))
     }
 
     #[test]
     fn no_media_text() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         let s = scene(&app);
         assert_eq!(
             (s.title.as_str(), s.artist.as_str()),
@@ -391,7 +471,7 @@ mod tests {
 
     #[test]
     fn blank_title_text() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         let media = MediaInfo {
             title: "  ".into(),
             ..song()
@@ -402,15 +482,25 @@ mod tests {
 
     #[test]
     fn same_event_has_no_effect() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         for event in [
             Event::Volume(Some(speaker())),
             Event::Media(Some(song())),
-            Event::SetFormat24h(false),
+            Event::Stats(Stats { cpu: 7, ram: 83 }),
         ] {
             assert_eq!(app.apply(event.clone(), m(0)), vec![Effect::Redraw]);
             assert_eq!(app.apply(event, m(0)), vec![]);
         }
+        assert_eq!(scene(&app).stats.unwrap(), "CPU 7%   RAM 83%");
+        let settings = Event::Configure(Config {
+            format_24h: false,
+            show_stats: false,
+            ..Config::default()
+        });
+        let saved = vec![Effect::SaveSettings, Effect::Redraw];
+        assert_eq!(app.apply(settings.clone(), m(0)), saved);
+        assert_eq!(app.apply(settings, m(0)), vec![]);
+        assert_eq!(scene(&app).stats, None);
         app.apply(at(20_810, 14, 5), m(0));
         assert_eq!(scene(&app).clock, "2:05 PM");
         // Neither do clicks and ticks that leave everything as it was.
@@ -425,7 +515,7 @@ mod tests {
 
     #[test]
     fn disabled_button_ignored() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         let buttons = [
             (Hit::Prev, MediaCommand::Prev),
             (Hit::PlayPause, MediaCommand::Toggle),
@@ -452,7 +542,7 @@ mod tests {
 
     #[test]
     fn timer_left_only_while_running() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         assert_eq!(app.timer_left(m(0)), None);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         assert_eq!(app.timer_left(m(1)), Some(m(24)));
@@ -463,7 +553,7 @@ mod tests {
 
     #[test]
     fn media_click() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         app.apply(Event::Media(Some(song())), m(0));
         for (hit, command) in [
             (Hit::Prev, MediaCommand::Prev),
@@ -479,7 +569,7 @@ mod tests {
 
     #[test]
     fn slider_updates_at_once() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         let muted = VolumeInfo {
             muted: true,
             ..speaker()
@@ -508,7 +598,7 @@ mod tests {
 
     #[test]
     fn scrolling_moves_the_volume() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         assert_eq!(app.apply(Event::Scroll(1.0), m(0)), vec![]);
         let muted = VolumeInfo {
             level: 0.5,
@@ -530,43 +620,90 @@ mod tests {
 
     #[test]
     fn prayer_is_announced_once() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         app.apply(at(20_810, 14, 0), m(0));
         assert_eq!(scene(&app).prayer, "");
         assert_eq!(app.minutes_to_prayer(), None);
-        let surabaya = prayer::find_city("Surabaya");
-        let set = app.apply(Event::SetCity(surabaya), m(0));
-        assert_eq!(set, vec![Effect::Redraw]);
+        app.apply(Event::Configure(surabaya()), m(0));
         assert_eq!(scene(&app).prayer, "Asar 14:58");
-        assert_eq!(app.minutes_to_prayer(), Some(58));
+        assert_eq!(app.minutes_to_prayer(), Some(48));
 
+        assert_eq!(app.apply(at(20_810, 14, 47), m(0)), vec![Effect::Redraw]);
+        let began = vec![Effect::PrayerReminder { sound: true }, Effect::Redraw];
+        assert_eq!(app.apply(at(20_810, 14, 48), m(0)), began);
+        let s = scene(&app);
+        assert_eq!(
+            (s.prayer.as_str(), s.prayer_due),
+            ("Asar 10 menit lagi", true)
+        );
+        assert_eq!(app.minutes_to_prayer(), Some(10));
         assert_eq!(app.apply(at(20_810, 14, 57), m(0)), vec![Effect::Redraw]);
-        let began = vec![Effect::PrayerBegan, Effect::Redraw];
+        assert_eq!(scene(&app).prayer, "Asar 1 menit lagi");
         assert_eq!(app.apply(at(20_810, 14, 58), m(0)), began);
         assert_eq!(app.apply(at(20_810, 14, 58), m(0)), vec![]);
         assert_eq!(app.apply(at(20_810, 14, 59), m(0)), vec![Effect::Redraw]);
         let s = scene(&app);
-        assert_eq!((s.prayer.as_str(), s.prayer_now), ("Waktu Asar", true));
+        assert_eq!((s.prayer.as_str(), s.prayer_due), ("Waktu Asar", true));
         assert_eq!(app.apply(at(20_810, 15, 8), m(0)), vec![Effect::Redraw]);
-        assert!(!scene(&app).prayer_now);
+        assert!(!scene(&app).prayer_due);
         // Back from a sleep, on the next day.
         assert_eq!(app.apply(at(20_811, 15, 3), m(0)), began);
         // Too late to announce.
         assert_eq!(app.apply(at(20_811, 18, 30), m(0)), vec![Effect::Redraw]);
-        app.apply(Event::SetFormat24h(false), m(0));
+        let quiet = Config {
+            format_24h: false,
+            reminder_minutes: 0,
+            prayer_sound: false,
+            ..surabaya()
+        };
+        app.apply(Event::Configure(quiet), m(0));
         assert_eq!(scene(&app).prayer, "Isya 7:04 PM");
+        assert_eq!(app.apply(at(20_811, 19, 3), m(0)), vec![Effect::Redraw]);
+        let began = vec![Effect::PrayerReminder { sound: false }, Effect::Redraw];
+        assert_eq!(app.apply(at(20_811, 19, 4), m(0)), began);
+    }
+
+    #[test]
+    fn scrolling_sets_the_timer() {
+        let mut app = app();
+        // Touchpads send parts of a notch.
+        assert_eq!(app.apply(Event::ScrollTimer(0.5), m(0)), vec![]);
+        assert_eq!(
+            app.apply(Event::ScrollTimer(0.5), m(0)),
+            vec![Effect::Redraw]
+        );
+        assert_eq!(scene(&app).timer_label, "Timer 26:00");
+        app.apply(Event::ScrollTimer(-3.0), m(0));
+        assert_eq!(scene(&app).timer_label, "Timer 23:00");
+        // Starting it makes it the length to remember.
+        let start = Event::Click(Hit::TimerToggle);
+        let saved = vec![Effect::Redraw, Effect::SaveSettings];
+        assert_eq!(app.apply(start.clone(), m(0)), saved);
+        assert_eq!(app.config().timer_minutes, Some(23));
+        assert_eq!(app.apply(Event::ScrollTimer(1.0), m(0)), vec![]);
+        app.apply(start.clone(), m(1));
+        assert_eq!(app.apply(start, m(2)), vec![Effect::Redraw]);
+        // The menu does not know it.
+        app.apply(Event::Configure(surabaya()), m(2));
+        assert_eq!(app.config().timer_minutes, Some(23));
+        let next = App::new(app.config().clone());
+        assert_eq!(scene(&next).timer_label, "Timer 23:00");
     }
 
     #[test]
     fn no_announcement_at_the_start() {
-        let mut app = App::new(true, prayer::find_city("Surabaya"));
+        let mut app = App::new(Config {
+            city: Some("surabaya".into()),
+            ..Config::default()
+        });
+        assert_eq!(app.config(), &surabaya());
         assert_eq!(app.apply(at(20_810, 14, 59), m(0)), vec![Effect::Redraw]);
-        assert!(scene(&app).prayer_now);
+        assert!(scene(&app).prayer_due);
     }
 
     #[test]
     fn mute_click() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         app.apply(Event::Volume(Some(speaker())), m(0));
         assert_eq!(
             app.apply(Event::Click(Hit::Mute), m(0)),
@@ -577,7 +714,7 @@ mod tests {
 
     #[test]
     fn no_audio_device() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         app.apply(Event::Volume(None), m(0));
         assert_eq!(app.apply(Event::Click(Hit::Volume(0.5)), m(0)), vec![]);
         assert_eq!(app.apply(Event::Click(Hit::Mute), m(0)), vec![]);
@@ -585,7 +722,7 @@ mod tests {
 
     #[test]
     fn timer_finish() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         assert_eq!(app.apply(Event::Tick, m(24)), vec![Effect::Redraw]);
         // Still reported while hidden.
@@ -600,7 +737,7 @@ mod tests {
     #[test]
     fn timer_click_after_deadline() {
         for hit in [Hit::TimerToggle, Hit::TimerReset, Hit::TimerPreset] {
-            let mut app = App::new(true, None);
+            let mut app = app();
             app.apply(Event::Click(Hit::TimerToggle), m(0));
             assert_eq!(
                 app.apply(Event::Click(hit), m(26)),
@@ -615,7 +752,7 @@ mod tests {
 
     #[test]
     fn fullscreen_and_hidden() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         assert!(app.visible());
         let full = app.apply(Event::Fullscreen(true), m(0));
         assert_eq!(full, vec![Effect::Visibility]);
@@ -635,7 +772,7 @@ mod tests {
             let effects = app.apply(Event::Click(Hit::TimerReset), at);
             assert_eq!(effects == vec![Effect::Redraw], expected);
         }
-        let mut app = App::new(true, None);
+        let mut app = app();
         check(&mut app, m(0), false);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         check(&mut app, m(1), true);
@@ -654,7 +791,7 @@ mod tests {
 
     #[test]
     fn resume_updates_timer_and_media() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         let resumed = app.apply(Event::Resumed, m(0));
         assert_eq!(resumed, vec![Effect::RefreshMedia]);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
@@ -667,7 +804,7 @@ mod tests {
 
     #[test]
     fn device_change() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         assert_eq!(
             app.apply(Event::DefaultDeviceChanged, m(0)),
             vec![Effect::RebindVolume]
@@ -676,7 +813,7 @@ mod tests {
 
     #[test]
     fn labels() {
-        let mut app = App::new(true, None);
+        let mut app = app();
         assert_eq!(scene(&app).timer_label, "Fokus 25:00");
 
         app.apply(Event::Click(Hit::TimerToggle), m(0));
