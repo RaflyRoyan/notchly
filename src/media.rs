@@ -65,6 +65,11 @@ impl MediaHandle {
         // Without a worker there is no music to control.
         let _ = self.worker.send(Msg::Command(command));
     }
+
+    /// Checks the session again, in case Windows did not report a change.
+    pub fn refresh(&self) {
+        let _ = self.worker.send(Msg::Refresh);
+    }
 }
 
 /// Starts following the current media session. Does not wait for Windows, and
@@ -90,7 +95,8 @@ pub fn start(sink: EventSink) -> MediaHandle {
 /// Runs the worker. Returns early only if Windows offers no media sessions.
 fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> Result<()> {
     init_com()?;
-    let manager = connect(&refresh)?;
+    let mut backoff = Backoff::default();
+    let mut connection = connect(&refresh, &mut backoff, &UNAVAILABLE)?;
     // Clicks from before this point come in the same batch, without a session to
     // act on.
     let _ = refresh.send(Msg::Refresh);
@@ -105,8 +111,25 @@ fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> R
             }
         }
         if changed {
-            // Fails if there is no session.
-            let session = manager.GetCurrentSession().ok();
+            let session = match optional(connection.manager.GetCurrentSession()) {
+                Ok(session) => session,
+                Err(error) => {
+                    log::failed("Membaca sesi musik", error);
+                    // The old session went with the connection.
+                    release(current.take());
+                    sink.send(Event::Media(None));
+                    std::thread::sleep(backoff.pause());
+                    // Windows has media sessions, so no error is final.
+                    let next = connect(&refresh, &mut backoff, &[])?;
+                    release(Some(std::mem::replace(&mut connection, next)));
+                    // Clicks from the meantime are dropped, as at the start.
+                    let _ = refresh.send(Msg::Refresh);
+                    continue;
+                }
+            };
+            log::solved("Membaca sesi musik");
+            // Only now: a connection that gives no answer must not cause a fast loop.
+            backoff.reset();
             if current.as_ref().map(|f| &f.session) != session.as_ref() {
                 let next = session.map(|session| Followed::new(session, &refresh));
                 release(std::mem::replace(&mut current, next));
@@ -117,22 +140,54 @@ fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> R
     Ok(())
 }
 
-/// Windows refuses this while any player hangs, so it goes on until it works.
-fn connect(refresh: &Sender<Msg>) -> Result<Manager> {
-    let attempt = || {
-        let manager = Manager::RequestAsync()?.join()?;
-        manager.CurrentSessionChanged(&on_change(refresh, || {}))?;
-        Ok(manager)
-    };
-    retry(attempt, std::thread::sleep)
+/// Tells "nothing there" from an error: the `windows` crate turns a null result into
+/// an error whose code is a success.
+fn optional<T>(answer: Result<T>) -> Result<Option<T>> {
+    match answer {
+        Err(error) if error.code().is_ok() => Ok(None),
+        answer => answer.map(Some),
+    }
 }
 
-/// Repeats `attempt` until it succeeds or fails with one of `UNAVAILABLE`.
-fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Duration)) -> Result<T> {
-    let mut backoff = Backoff::default();
+/// The session manager with its handler, which is removed on drop.
+struct Connection {
+    manager: Manager,
+    session_changed: i64,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        let _ = self
+            .manager
+            .RemoveCurrentSessionChanged(self.session_changed);
+    }
+}
+
+/// Windows refuses this while any player hangs, so it goes on until it works or
+/// fails with one of the `last` errors.
+fn connect(refresh: &Sender<Msg>, backoff: &mut Backoff, last: &[HRESULT]) -> Result<Connection> {
+    let attempt = || {
+        let manager = Manager::RequestAsync()?.join()?;
+        let session_changed = manager.CurrentSessionChanged(&on_change(refresh, || {}))?;
+        Ok(Connection {
+            manager,
+            session_changed,
+        })
+    };
+    retry(backoff, last, attempt, std::thread::sleep)
+}
+
+/// Repeats `attempt` until it succeeds or fails with one of the `last` errors.
+/// The caller resets `backoff`.
+fn retry<T>(
+    backoff: &mut Backoff,
+    last: &[HRESULT],
+    mut attempt: impl FnMut() -> Result<T>,
+    mut sleep: impl FnMut(Duration),
+) -> Result<T> {
     loop {
         match attempt() {
-            Err(error) if !UNAVAILABLE.contains(&error.code()) => {
+            Err(error) if !last.contains(&error.code()) => {
                 log::failed("Menghubungi pemutar musik", error);
                 sleep(backoff.pause());
             }
@@ -146,11 +201,11 @@ fn retry<T>(mut attempt: impl FnMut() -> Result<T>, mut sleep: impl FnMut(Durati
     }
 }
 
-/// Drops a session on a thread of its own: Windows can block the release of the
-/// session of a hung player for 10 seconds.
-fn release(followed: Option<Followed>) {
-    if let Some(followed) = followed {
-        let _ = std::thread::Builder::new().spawn(move || drop(followed));
+/// Drops a session or connection on a thread of its own: Windows can block the
+/// release of the session of a hung player for 10 seconds.
+fn release<T: Send + 'static>(old: Option<T>) {
+    if let Some(old) = old {
+        let _ = std::thread::Builder::new().spawn(move || drop(old));
     }
 }
 
@@ -988,6 +1043,8 @@ mod tests {
         let mut pauses = vec![];
         let mut attempts = 0;
         let connected = retry(
+            &mut Backoff::default(),
+            &UNAVAILABLE,
             || {
                 attempts += 1;
                 if attempts <= 7 {
@@ -1007,6 +1064,8 @@ mod tests {
         for code in UNAVAILABLE {
             let mut attempts = 0;
             let result = retry(
+                &mut Backoff::default(),
+                &UNAVAILABLE,
                 || -> Result<()> {
                     attempts += 1;
                     Err(Error::from_hresult(code))
@@ -1016,6 +1075,33 @@ mod tests {
             assert_eq!(result.unwrap_err().code(), code);
             assert_eq!(attempts, 1);
         }
+    }
+
+    #[test]
+    fn no_session_is_not_an_error() {
+        // How the `windows` crate reports a null session.
+        assert_eq!(optional(Err::<(), _>(Error::empty())), Ok(None));
+        assert_eq!(optional(Ok(1)), Ok(Some(1)));
+        for code in [RPC_E_CALL_CANCELED, E_FAIL, E_NOINTERFACE] {
+            let error = optional(Err::<(), _>(Error::from_hresult(code))).unwrap_err();
+            assert_eq!(error.code(), code);
+        }
+    }
+
+    #[test]
+    fn reconnecting_never_gives_up_or_speeds_up() {
+        let mut backoff = Backoff::default();
+        // The pause before reconnecting.
+        assert_eq!(backoff.pause().as_secs(), 5);
+        let mut errors = UNAVAILABLE.into_iter();
+        let mut pauses = vec![];
+        let attempt = || errors.next().map_or(Ok(()), |code| Err(code.into()));
+        let sleep = |pause: Duration| pauses.push(pause.as_secs());
+        retry(&mut backoff, &[], attempt, sleep).unwrap();
+        assert_eq!(pauses, [10, 20, 40]);
+        // A connection alone is no success: without a session answer, the next
+        // pause is longer still.
+        assert_eq!(backoff.pause().as_secs(), 60);
     }
 
     #[test]
@@ -1095,7 +1181,7 @@ mod tests {
                 Ok(())
             }
         };
-        retry(attempt, |_| {}).unwrap();
+        retry(&mut Backoff::default(), &UNAVAILABLE, attempt, |_| {}).unwrap();
         let expected = [
             "Menghubungi pemutar musik gagal: Unspecified error (0x80004005)",
             "Menghubungi pemutar musik beres",

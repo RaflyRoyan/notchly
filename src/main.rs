@@ -26,6 +26,7 @@ fn main() {
         .ok();
     let result = window.run(move |effect| match (effect, &mut volume) {
         (Effect::Media(command), _) => media.send(command),
+        (Effect::RefreshMedia, _) => media.refresh(),
         (Effect::SetVolume(level), Some(volume)) => volume.set_level(level),
         (Effect::SetMute(muted), Some(volume)) => volume.set_mute(muted),
         (Effect::RebindVolume, Some(volume)) => volume.rebind(),

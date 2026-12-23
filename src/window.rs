@@ -451,7 +451,7 @@ impl Ui {
             Input::Paint => self.hover(now),
             // `catch_up` does the work.
             Input::Timer => {}
-            Input::Resumed => self.apply(Event::Tick, now),
+            Input::Resumed => self.apply(Event::Resumed, now),
             Input::TimeChanged => self.dirty = true,
             Input::Events => {
                 while let Ok(event) = self.events.try_recv() {
@@ -566,9 +566,11 @@ impl Ui {
                     self.reveal.open_for(now, FINISHED_OPEN);
                 }
             }
-            Effect::Media(_) | Effect::SetVolume(_) | Effect::SetMute(_) | Effect::RebindVolume => {
-                (self.outside)(effect)
-            }
+            Effect::Media(_)
+            | Effect::RefreshMedia
+            | Effect::SetVolume(_)
+            | Effect::SetMute(_)
+            | Effect::RebindVolume => (self.outside)(effect),
         }
     }
 
@@ -725,6 +727,9 @@ impl Ui {
             }
             let _ = ShowWindow(self.hwnd, SW_HIDE);
         }
+        // `WM_MOUSELEAVE` may not come for a hidden window. Last, because
+        // `end_drag` starts tracking.
+        self.tracking = false;
     }
 
     fn set_dpi(&mut self, dpi: u32) {

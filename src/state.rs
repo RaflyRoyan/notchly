@@ -47,6 +47,8 @@ pub enum Event {
     DefaultDeviceChanged,
     Click(Hit),
     Tick,
+    /// The PC woke up.
+    Resumed,
     Fullscreen(bool),
     ToggleHidden,
     SetFormat24h(bool),
@@ -58,6 +60,7 @@ pub enum Effect {
     /// `visible()` changed.
     Visibility,
     Media(MediaCommand),
+    RefreshMedia,
     SetVolume(f32),
     SetMute(bool),
     RebindVolume,
@@ -115,6 +118,11 @@ impl App {
             Event::Tick => {
                 let running = self.timer.status() == Status::Running;
                 return self.finish_timer(now).unwrap_or_else(|| redraw_if(running));
+            }
+            Event::Resumed => {
+                let mut effects = self.apply(Event::Tick, now);
+                effects.push(Effect::RefreshMedia);
+                return effects;
             }
             Event::Fullscreen(fullscreen) => self.fullscreen = fullscreen,
             Event::ToggleHidden => self.hidden = !self.hidden,
@@ -195,8 +203,16 @@ impl App {
             },
             Hit::Volume(level) => match &mut self.volume {
                 Some(volume) if volume.level != level => {
+                    // Raising the level also unmutes, like the slider of Windows.
+                    let unmute = volume.muted && level > volume.level;
                     volume.level = level;
-                    vec![Effect::SetVolume(level), Effect::Redraw]
+                    let mut effects = vec![Effect::SetVolume(level)];
+                    if unmute {
+                        volume.muted = false;
+                        effects.push(Effect::SetMute(false));
+                    }
+                    effects.push(Effect::Redraw);
+                    effects
                 }
                 _ => vec![],
             },
@@ -389,16 +405,26 @@ mod tests {
             muted: true,
             ..speaker()
         };
-        app.apply(Event::Volume(Some(muted)), m(0));
-        assert_eq!(
-            app.apply(Event::Click(Hit::Volume(0.5)), m(0)),
-            vec![Effect::SetVolume(0.5), Effect::Redraw]
-        );
-        let level = VolumeInfo {
-            level: 0.5,
-            muted: true,
+        app.apply(Event::Volume(Some(muted.clone())), m(0));
+        let mut slide = |level| {
+            let effects = app.apply(Event::Click(Hit::Volume(level)), m(0));
+            (effects, scene(&app).volume.unwrap())
         };
-        assert_eq!(scene(&app).volume, Some(level));
+        // Neither the same level nor a lower one unmutes.
+        assert_eq!(slide(0.2), (vec![], muted));
+        let volume = |level, muted| VolumeInfo { level, muted };
+        let lower = vec![Effect::SetVolume(0.1), Effect::Redraw];
+        assert_eq!(slide(0.1), (lower, volume(0.1, true)));
+        // A higher one does, once per drag. The level comes first, so that the old
+        // one is not heard.
+        let raise = vec![
+            Effect::SetVolume(0.5),
+            Effect::SetMute(false),
+            Effect::Redraw,
+        ];
+        assert_eq!(slide(0.5), (raise, volume(0.5, false)));
+        let further = vec![Effect::SetVolume(0.6), Effect::Redraw];
+        assert_eq!(slide(0.6), (further, volume(0.6, false)));
     }
 
     #[test]
@@ -487,6 +513,19 @@ mod tests {
         assert!(!app.scene(m(28), 0, 0).timer_active);
         check(&mut app, m(28), true);
         check(&mut app, m(28), false);
+    }
+
+    #[test]
+    fn resume_updates_timer_and_media() {
+        let mut app = App::new(true);
+        let resumed = app.apply(Event::Resumed, m(0));
+        assert_eq!(resumed, vec![Effect::RefreshMedia]);
+        app.apply(Event::Click(Hit::TimerToggle), m(0));
+        // The timer ran out during the sleep.
+        assert_eq!(
+            app.apply(Event::Resumed, m(60)),
+            vec![Effect::TimerFinished, Effect::Redraw, Effect::RefreshMedia]
+        );
     }
 
     #[test]
