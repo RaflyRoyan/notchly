@@ -14,11 +14,16 @@ const FILE: &str = "config.toml";
 #[serde(default)]
 pub struct Config {
     pub format_24h: bool,
+    /// The city for the prayer times; without one they are off.
+    pub city: Option<String>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { format_24h: true }
+        Self {
+            format_24h: true,
+            city: None,
+        }
     }
 }
 
@@ -80,10 +85,11 @@ mod tests {
     #[test]
     fn round_trip() {
         let dir = folder("round-trip");
-        save(&dir, &Config { format_24h: false }).unwrap();
-        assert!(!load(&dir).format_24h);
-        save(&dir, &Config { format_24h: true }).unwrap();
-        assert!(load(&dir).format_24h);
+        for (format_24h, city) in [(false, Some("Banda Aceh".into())), (true, None)] {
+            let config = Config { format_24h, city };
+            save(&dir, &config).unwrap();
+            assert_eq!(load(&dir), config);
+        }
         fs::remove_dir_all(dir).unwrap();
     }
 

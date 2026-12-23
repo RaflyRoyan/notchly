@@ -20,16 +20,17 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreateIconFromResourceEx, CreatePopupMenu, CreateWindowExW, DestroyIcon,
-    DestroyMenu, DestroyWindow, GetCursorPos, HICON, LR_DEFAULTCOLOR, MF_CHECKED, MF_SEPARATOR,
-    MF_STRING, PostMessageW, RegisterWindowMessageW, SM_CXSMICON, SetForegroundWindow,
-    TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenuEx, WM_APP, WM_LBUTTONUP, WM_NULL,
-    WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_POPUP,
+    DestroyMenu, DestroyWindow, GetCursorPos, HICON, HMENU, LR_DEFAULTCOLOR, MENU_ITEM_FLAGS,
+    MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, PostMessageW, RegisterWindowMessageW,
+    SM_CXSMICON, SetForegroundWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenuEx, WM_APP, WM_LBUTTONUP, WM_NULL, WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_POPUP,
 };
-use windows::core::{Error, PCWSTR, Result, w};
+use windows::core::{Error, HSTRING, PCWSTR, Result, w};
 
 use crate::backoff::Backoff;
 use crate::config::{self, Config};
 use crate::log;
+use crate::prayer::{CITIES, City};
 use crate::state::Event;
 use crate::window::EventSink;
 
@@ -56,6 +57,7 @@ pub struct MenuState {
     pub hidden: bool,
     pub autostart: bool,
     pub format_24h: bool,
+    pub city: Option<&'static City>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -63,6 +65,7 @@ pub enum MenuAction {
     ToggleHidden,
     SetAutostart(bool),
     SetFormat24h(bool),
+    SetCity(Option<&'static City>),
     Quit,
 }
 
@@ -70,6 +73,9 @@ const TOGGLE_HIDDEN: i32 = 1;
 const AUTOSTART: i32 = 2;
 const FORMAT_24H: i32 = 3;
 const QUIT: i32 = 4;
+const NO_CITY: i32 = 5;
+/// The first of `CITIES`; the others follow.
+const FIRST_CITY: i32 = 100;
 
 /// What choosing the item `id` means. `None` if the menu was closed (0).
 fn action(id: i32, state: MenuState) -> Option<MenuAction> {
@@ -78,7 +84,11 @@ fn action(id: i32, state: MenuState) -> Option<MenuAction> {
         AUTOSTART => Some(MenuAction::SetAutostart(!state.autostart)),
         FORMAT_24H => Some(MenuAction::SetFormat24h(!state.format_24h)),
         QUIT => Some(MenuAction::Quit),
-        _ => None,
+        NO_CITY => Some(MenuAction::SetCity(None)),
+        _ => {
+            let city = CITIES.get(usize::try_from(id - FIRST_CITY).ok()?)?;
+            Some(MenuAction::SetCity(Some(city)))
+        }
     }
 }
 
@@ -165,12 +175,7 @@ impl Tray {
 
     /// Shows the menu and does what the user chooses. Dispatches messages until
     /// the menu closes.
-    pub fn open_menu(&self, hidden: bool, format_24h: bool, sink: &EventSink) {
-        let state = MenuState {
-            hidden,
-            autostart: autostart(),
-            format_24h,
-        };
+    pub fn open_menu(&self, state: MenuState, sink: &EventSink) {
         match self.show_menu(state) {
             Some(MenuAction::ToggleHidden) => sink.send(Event::ToggleHidden),
             Some(MenuAction::SetAutostart(on)) => match set_autostart(on) {
@@ -179,10 +184,11 @@ impl Tray {
             },
             Some(MenuAction::SetFormat24h(format_24h)) => {
                 sink.send(Event::SetFormat24h(format_24h));
-                match config::save(&config::dir(), &Config { format_24h }) {
-                    Ok(()) => log::solved("Menyimpan pengaturan"),
-                    Err(error) => log::failed("Menyimpan pengaturan", error),
-                }
+                save(format_24h, state.city);
+            }
+            Some(MenuAction::SetCity(city)) => {
+                sink.send(Event::SetCity(city));
+                save(state.format_24h, city);
             }
             Some(MenuAction::Quit) => {
                 // SAFETY: the window belongs to this thread.
@@ -231,6 +237,14 @@ impl Tray {
     }
 }
 
+fn save(format_24h: bool, city: Option<&City>) {
+    let city = city.map(|city| city.name.to_owned());
+    match config::save(&config::dir(), &Config { format_24h, city }) {
+        Ok(()) => log::solved("Menyimpan pengaturan"),
+        Err(error) => log::failed("Menyimpan pengaturan", error),
+    }
+}
+
 /// Runs `attempt` until it returns `true`, but only `ATTEMPTS` times.
 fn keep_trying(mut attempt: impl FnMut() -> bool, mut sleep: impl FnMut(Duration)) {
     let mut backoff = Backoff::default();
@@ -275,8 +289,40 @@ fn put_icon(hwnd: HWND) -> Result<()> {
     }
 }
 
+fn checked(on: bool) -> MENU_ITEM_FLAGS {
+    if on { MF_CHECKED } else { MF_STRING }
+}
+
+/// Appends the submenu with the cities to `menu`.
+unsafe fn add_cities(menu: HMENU, chosen: Option<&City>) -> Result<()> {
+    // SAFETY: the texts outlive the calls. `menu` owns the submenu once it is in it.
+    unsafe {
+        let cities = CreatePopupMenu()?;
+        let filled = AppendMenuW(
+            cities,
+            checked(chosen.is_none()),
+            NO_CITY as usize,
+            w!("Mati"),
+        )
+        .and_then(|()| AppendMenuW(cities, MF_SEPARATOR, 0, None))
+        .and_then(|()| {
+            CITIES
+                .iter()
+                .zip(FIRST_CITY as usize..)
+                .try_for_each(|(city, id)| {
+                    let flags = checked(chosen == Some(city));
+                    AppendMenuW(cities, flags, id, &HSTRING::from(city.name))
+                })
+        })
+        .and_then(|()| AppendMenuW(menu, MF_POPUP, cities.0 as usize, w!("Jadwal shalat")));
+        if filled.is_err() {
+            let _ = DestroyMenu(cities);
+        }
+        filled
+    }
+}
+
 unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
-    let checked = |on| if on { MF_CHECKED } else { MF_STRING };
     let toggle = if state.hidden {
         w!("Tampilkan")
     } else {
@@ -292,6 +338,7 @@ unsafe fn track_menu(owner: HWND, at: POINT, state: MenuState) -> Result<i32> {
                 add(checked(state.autostart), AUTOSTART, text)
             })
             .and_then(|()| add(checked(state.format_24h), FORMAT_24H, w!("Format 24 jam")))
+            .and_then(|()| add_cities(menu, state.city))
             .and_then(|()| add(MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|()| add(MF_STRING, QUIT, w!("Keluar")))
             .and_then(|()| {
@@ -348,7 +395,7 @@ fn run_command() -> io::Result<Vec<u16>> {
 }
 
 /// Whether Windows starts this `.exe` at login.
-fn autostart() -> bool {
+pub fn autostart() -> bool {
     let Ok(command) = run_command() else {
         return false;
     };
@@ -459,13 +506,41 @@ mod tests {
                 hidden: on,
                 autostart: on,
                 format_24h: on,
+                city: None,
             };
             let act = |id| action(id, state);
             assert_eq!(act(TOGGLE_HIDDEN), Some(MenuAction::ToggleHidden));
             assert_eq!(act(AUTOSTART), Some(MenuAction::SetAutostart(!on)));
             assert_eq!(act(FORMAT_24H), Some(MenuAction::SetFormat24h(!on)));
             assert_eq!(act(QUIT), Some(MenuAction::Quit));
+            assert_eq!(act(NO_CITY), Some(MenuAction::SetCity(None)));
+            let last = FIRST_CITY + CITIES.len() as i32 - 1;
+            assert_eq!(act(last), Some(MenuAction::SetCity(CITIES.last())));
+            assert_eq!(act(last + 1), None);
             assert_eq!(act(0), None);
+        }
+    }
+
+    #[test]
+    fn cities_are_in_the_menu() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetMenuItemCount, GetMenuState, GetSubMenu, MF_BYCOMMAND,
+        };
+        let id = |name| {
+            let at = CITIES.iter().position(|city| city.name == name);
+            FIRST_CITY + at.unwrap() as i32
+        };
+        // SAFETY: the menu is created, queried and destroyed here.
+        unsafe {
+            let menu = CreatePopupMenu().unwrap();
+            add_cities(menu, crate::prayer::find_city("Medan")).unwrap();
+            let cities = GetSubMenu(menu, 0);
+            assert_eq!(GetMenuItemCount(Some(cities)), CITIES.len() as i32 + 2);
+            let is_checked =
+                |id: i32| GetMenuState(cities, id as u32, MF_BYCOMMAND) & MF_CHECKED.0 != 0;
+            assert!(is_checked(id("Medan")));
+            assert!(!is_checked(id("Ambon")) && !is_checked(NO_CITY));
+            DestroyMenu(menu).unwrap();
         }
     }
 

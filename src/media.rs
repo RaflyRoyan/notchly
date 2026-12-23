@@ -52,6 +52,8 @@ const UNAVAILABLE: [HRESULT; 3] = [REGDB_E_CLASSNOTREG, E_NOINTERFACE, E_NOTIMPL
 #[derive(Debug, PartialEq)]
 pub enum Msg {
     Refresh,
+    /// A command got no answer from the player, so the connection may be dead.
+    CommandFailed,
     Command(MediaCommand),
 }
 
@@ -103,14 +105,22 @@ fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> R
 
     let mut current: Option<Followed> = None;
     while let Ok(first) = messages.recv() {
-        let (changed, commands) = coalesce(first, messages);
+        let batch = coalesce(first, messages);
         // Commands were meant for the session on screen, so they go first.
         if let Some(followed) = &current {
-            for command in commands {
-                followed.perform(command);
+            for command in batch.commands {
+                followed.perform(command, &refresh);
             }
         }
-        if changed {
+        if batch.reconnect {
+            // Windows does not report that its media service restarted. One attempt per
+            // failed click; if the player is the cause, the old connection stays.
+            if let Some(next) = log::checked("Menyambung ulang musik", open(&refresh)) {
+                release(current.take());
+                release(Some(std::mem::replace(&mut connection, next)));
+            }
+        }
+        if batch.refresh || batch.reconnect {
             let session = match optional(connection.manager.GetCurrentSession()) {
                 Ok(session) => session,
                 Err(error) => {
@@ -166,15 +176,16 @@ impl Drop for Connection {
 /// Windows refuses this while any player hangs, so it goes on until it works or
 /// fails with one of the `last` errors.
 fn connect(refresh: &Sender<Msg>, backoff: &mut Backoff, last: &[HRESULT]) -> Result<Connection> {
-    let attempt = || {
-        let manager = Manager::RequestAsync()?.join()?;
-        let session_changed = manager.CurrentSessionChanged(&on_change(refresh, || {}))?;
-        Ok(Connection {
-            manager,
-            session_changed,
-        })
-    };
-    retry(backoff, last, attempt, std::thread::sleep)
+    retry(backoff, last, || open(refresh), std::thread::sleep)
+}
+
+fn open(refresh: &Sender<Msg>) -> Result<Connection> {
+    let manager = Manager::RequestAsync()?.join()?;
+    let session_changed = manager.CurrentSessionChanged(&on_change(refresh, || {}))?;
+    Ok(Connection {
+        manager,
+        session_changed,
+    })
 }
 
 /// Repeats `attempt` until it succeeds or fails with one of the `last` errors.
@@ -209,18 +220,27 @@ fn release<T: Send + 'static>(old: Option<T>) {
     }
 }
 
-/// Takes everything that is waiting in `rx`: whether to refresh, and the commands
-/// in order. However many changes there were, only the last state is read.
-pub fn coalesce(first: Msg, rx: &Receiver<Msg>) -> (bool, Vec<MediaCommand>) {
-    let mut refresh = false;
-    let mut commands = vec![];
+/// What a number of messages ask for together.
+#[derive(Debug, Default, PartialEq)]
+pub struct Batch {
+    pub refresh: bool,
+    pub reconnect: bool,
+    /// In order.
+    pub commands: Vec<MediaCommand>,
+}
+
+/// Takes everything that is waiting in `rx`. However many changes there were, only
+/// the last state is read.
+pub fn coalesce(first: Msg, rx: &Receiver<Msg>) -> Batch {
+    let mut batch = Batch::default();
     for msg in std::iter::once(first).chain(rx.try_iter()) {
         match msg {
-            Msg::Refresh => refresh = true,
-            Msg::Command(command) => commands.push(command),
+            Msg::Refresh => batch.refresh = true,
+            Msg::CommandFailed => batch.reconnect = true,
+            Msg::Command(command) => batch.commands.push(command),
         }
     }
-    (refresh, commands)
+    batch
 }
 
 fn init_com() -> Result<()> {
@@ -327,21 +347,26 @@ impl Followed {
     }
 
     /// Does not wait for the player: its reaction arrives as a change.
-    fn perform(&self, command: MediaCommand) {
+    fn perform(&self, command: MediaCommand, refresh: &Sender<Msg>) {
         let request = match command {
             MediaCommand::Prev => self.session.TrySkipPreviousAsync(),
             MediaCommand::Toggle => self.session.TryTogglePlayPauseAsync(),
             MediaCommand::Next => self.session.TrySkipNextAsync(),
         };
-        if let Err(error) = request.and_then(|request| request.when(log_command)) {
-            log_command(Err(error));
+        let worker = refresh.clone();
+        let answered = move |answer| finish_command(answer, &worker);
+        if let Err(error) = request.and_then(|request| request.when(answered)) {
+            finish_command(Err(error), refresh);
         }
     }
 }
 
-/// Logs the answer of a player to a command: whether it was accepted. Runs on a
-/// thread of Windows.
-fn log_command(answer: Result<bool>) {
+/// Logs the answer of a player to a command: whether it was accepted. Reports an
+/// error to the worker. Runs on a thread of Windows.
+fn finish_command(answer: Result<bool>, worker: &Sender<Msg>) {
+    if answer.is_err() {
+        let _ = worker.send(Msg::CommandFailed);
+    }
     let answer = answer.map_err(io::Error::from).and_then(|accepted| {
         accepted
             .then_some(())
@@ -792,12 +817,31 @@ mod tests {
         tx.send(Msg::Refresh).unwrap();
         assert_eq!(
             coalesce(Msg::Refresh, &rx),
-            (true, vec![MediaCommand::Next])
+            Batch {
+                refresh: true,
+                commands: vec![MediaCommand::Next],
+                ..Default::default()
+            }
         );
         assert_eq!(
             coalesce(Msg::Command(MediaCommand::Prev), &rx),
-            (false, vec![MediaCommand::Prev])
+            Batch {
+                commands: vec![MediaCommand::Prev],
+                ..Default::default()
+            }
         );
+    }
+
+    #[test]
+    fn only_a_command_without_an_answer_reconnects() {
+        let (tx, rx) = channel();
+        finish_command(Ok(true), &tx);
+        // The player declined, so the connection works.
+        finish_command(Ok(false), &tx);
+        assert!(rx.try_recv().is_err());
+        finish_command(Err(E_NOTIMPL.into()), &tx);
+        let batch = coalesce(rx.try_recv().unwrap(), &rx);
+        assert!(batch.reconnect && !batch.refresh && batch.commands.is_empty());
     }
 
     fn named(title: &str) -> Name {
@@ -1158,7 +1202,7 @@ mod tests {
     #[test]
     fn command_errors_are_logged() {
         let log = |result| {
-            log_command(result);
+            finish_command(result, &channel().0);
             log::recorded()
         };
         assert_eq!(log(Ok(true)), ["Mengirim perintah musik beres"]);

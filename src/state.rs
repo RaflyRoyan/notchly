@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::prayer::{self, City, Moment, Prayer};
 use crate::timer::{Phase, Status, Timer};
 use crate::ui::{Hit, format_clock};
 
@@ -46,12 +47,18 @@ pub enum Event {
     Volume(Option<VolumeInfo>),
     DefaultDeviceChanged,
     Click(Hit),
+    /// The mouse wheel was turned up by this many notches.
+    Scroll(f32),
+    /// The local time, at least once per minute.
+    Time(Moment),
     Tick,
     /// The PC woke up.
     Resumed,
     Fullscreen(bool),
     ToggleHidden,
     SetFormat24h(bool),
+    /// The city for the prayer times, or none to turn them off.
+    SetCity(Option<&'static City>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -65,7 +72,11 @@ pub enum Effect {
     SetMute(bool),
     RebindVolume,
     TimerFinished,
+    PrayerBegan,
 }
+
+/// Volume per notch of the mouse wheel, as on the taskbar.
+const SCROLL_STEP: f32 = 0.02;
 
 /// Everything the renderer draws.
 #[derive(Clone, Debug, PartialEq)]
@@ -84,10 +95,16 @@ pub struct Scene {
     /// Running or paused.
     pub timer_active: bool,
     pub can_reset: bool,
+    /// The prayer that just began or the next one. Empty without a city.
+    pub prayer: String,
+    pub prayer_now: bool,
 }
 
 pub struct App {
     format_24h: bool,
+    city: Option<&'static City>,
+    /// `None` until the first `Event::Time`.
+    time: Option<Moment>,
     media: Option<MediaInfo>,
     volume: Option<VolumeInfo>,
     timer: Timer,
@@ -96,9 +113,11 @@ pub struct App {
 }
 
 impl App {
-    pub fn new(format_24h: bool) -> Self {
+    pub fn new(format_24h: bool, city: Option<&'static City>) -> Self {
         Self {
             format_24h,
+            city,
+            time: None,
             media: None,
             volume: None,
             timer: Timer::new(),
@@ -113,8 +132,17 @@ impl App {
             Event::Media(media) => return redraw_if(replace(&mut self.media, media)),
             Event::Volume(volume) => return redraw_if(replace(&mut self.volume, volume)),
             Event::SetFormat24h(h24) => return redraw_if(replace(&mut self.format_24h, h24)),
+            Event::SetCity(city) => return redraw_if(replace(&mut self.city, city)),
+            Event::Time(time) => return self.set_time(time),
             Event::DefaultDeviceChanged => return vec![Effect::RebindVolume],
             Event::Click(hit) => return self.click(hit, now),
+            Event::Scroll(notches) => {
+                let Some(volume) = &self.volume else {
+                    return vec![];
+                };
+                let level = (volume.level + notches * SCROLL_STEP).clamp(0.0, 1.0);
+                return self.click(Hit::Volume(level), now);
+            }
             Event::Tick => {
                 let running = self.timer.status() == Status::Running;
                 return self.finish_timer(now).unwrap_or_else(|| redraw_if(running));
@@ -147,12 +175,32 @@ impl App {
         self.format_24h
     }
 
+    pub fn city(&self) -> Option<&'static City> {
+        self.city
+    }
+
+    /// Minutes until `Event::Time` can matter while the pill is hidden.
+    pub fn minutes_to_prayer(&self) -> Option<u32> {
+        Some(prayer::minutes_to_change(self.city?, self.time?))
+    }
+
     /// Time left while the timer runs.
     pub fn timer_left(&self, now: Duration) -> Option<Duration> {
         (self.timer.status() == Status::Running).then(|| self.timer.remaining(now))
     }
 
-    pub fn scene(&self, now: Duration, hour: u32, minute: u32) -> Scene {
+    pub fn scene(&self, now: Duration) -> Scene {
+        let time = self.time.unwrap_or_default();
+        let clock = |minute: u32| format_clock(minute / 60, minute % 60, self.format_24h);
+        let prayer_now = self.current_prayer();
+        let prayer = match (prayer_now, self.city) {
+            (Some(prayer), _) => format!("Waktu {}", prayer.name()),
+            (None, Some(city)) => {
+                let (prayer, at) = prayer::next(city, time);
+                format!("{} {}", prayer.name(), clock(at))
+            }
+            (None, None) => String::new(),
+        };
         let media = self.media.as_ref();
         let title = match media {
             None => "Tidak ada musik",
@@ -168,7 +216,7 @@ impl App {
         let left = self.timer.remaining(now).as_nanos().div_ceil(1_000_000_000);
         let status = self.timer.status();
         Scene {
-            clock: format_clock(hour, minute, self.format_24h),
+            clock: clock(time.minute),
             title: title.to_owned(),
             artist: media.map(|m| m.artist.clone()).unwrap_or_default(),
             cover: media.and_then(|m| m.cover.clone()),
@@ -181,6 +229,27 @@ impl App {
             timer_running: status == Status::Running,
             timer_active: status != Status::Idle,
             can_reset: self.can_reset(),
+            prayer,
+            prayer_now: prayer_now.is_some(),
+        }
+    }
+
+    fn current_prayer(&self) -> Option<Prayer> {
+        prayer::current(self.city?, self.time?)
+    }
+
+    fn set_time(&mut self, time: Moment) -> Vec<Effect> {
+        let before = self.time.map(|old| (old.day, self.current_prayer()));
+        if !replace(&mut self.time, Some(time)) {
+            return vec![];
+        }
+        let current = self.current_prayer();
+        // Not at the start: the prayer did not begin just then.
+        let began = before.is_some_and(|before| before != (time.day, current));
+        if began && current.is_some() {
+            vec![Effect::PrayerBegan, Effect::Redraw]
+        } else {
+            vec![Effect::Redraw]
         }
     }
 
@@ -293,13 +362,22 @@ mod tests {
         }
     }
 
+    /// A time in the zone of Surabaya. Day 20810 is 2026-12-23.
+    fn at(day: i32, hour: u32, minute: u32) -> Event {
+        Event::Time(Moment {
+            day,
+            minute: hour * 60 + minute,
+            utc_offset: 420,
+        })
+    }
+
     fn scene(app: &App) -> Scene {
-        app.scene(m(0), 14, 5)
+        app.scene(m(0))
     }
 
     #[test]
     fn no_media_text() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         let s = scene(&app);
         assert_eq!(
             (s.title.as_str(), s.artist.as_str()),
@@ -313,7 +391,7 @@ mod tests {
 
     #[test]
     fn blank_title_text() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         let media = MediaInfo {
             title: "  ".into(),
             ..song()
@@ -324,7 +402,7 @@ mod tests {
 
     #[test]
     fn same_event_has_no_effect() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         for event in [
             Event::Volume(Some(speaker())),
             Event::Media(Some(song())),
@@ -333,6 +411,7 @@ mod tests {
             assert_eq!(app.apply(event.clone(), m(0)), vec![Effect::Redraw]);
             assert_eq!(app.apply(event, m(0)), vec![]);
         }
+        app.apply(at(20_810, 14, 5), m(0));
         assert_eq!(scene(&app).clock, "2:05 PM");
         // Neither do clicks and ticks that leave everything as it was.
         for event in [
@@ -346,7 +425,7 @@ mod tests {
 
     #[test]
     fn disabled_button_ignored() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         let buttons = [
             (Hit::Prev, MediaCommand::Prev),
             (Hit::PlayPause, MediaCommand::Toggle),
@@ -373,7 +452,7 @@ mod tests {
 
     #[test]
     fn timer_left_only_while_running() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         assert_eq!(app.timer_left(m(0)), None);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         assert_eq!(app.timer_left(m(1)), Some(m(24)));
@@ -384,7 +463,7 @@ mod tests {
 
     #[test]
     fn media_click() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         app.apply(Event::Media(Some(song())), m(0));
         for (hit, command) in [
             (Hit::Prev, MediaCommand::Prev),
@@ -400,7 +479,7 @@ mod tests {
 
     #[test]
     fn slider_updates_at_once() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         let muted = VolumeInfo {
             muted: true,
             ..speaker()
@@ -428,8 +507,66 @@ mod tests {
     }
 
     #[test]
+    fn scrolling_moves_the_volume() {
+        let mut app = App::new(true, None);
+        assert_eq!(app.apply(Event::Scroll(1.0), m(0)), vec![]);
+        let muted = VolumeInfo {
+            level: 0.5,
+            muted: true,
+        };
+        app.apply(Event::Volume(Some(muted)), m(0));
+        let mut scroll = |notches| {
+            app.apply(Event::Scroll(notches), m(0));
+            let volume = scene(&app).volume.unwrap();
+            ((volume.level * 1000.0).round(), volume.muted)
+        };
+        assert_eq!(scroll(-1.0), (480.0, true));
+        // Touchpads send parts of a notch.
+        assert_eq!(scroll(0.25), (485.0, false));
+        assert_eq!(scroll(99.0), (1000.0, false));
+        assert_eq!(scroll(-99.0), (0.0, false));
+        assert_eq!(app.apply(Event::Scroll(-1.0), m(0)), vec![]);
+    }
+
+    #[test]
+    fn prayer_is_announced_once() {
+        let mut app = App::new(true, None);
+        app.apply(at(20_810, 14, 0), m(0));
+        assert_eq!(scene(&app).prayer, "");
+        assert_eq!(app.minutes_to_prayer(), None);
+        let surabaya = prayer::find_city("Surabaya");
+        let set = app.apply(Event::SetCity(surabaya), m(0));
+        assert_eq!(set, vec![Effect::Redraw]);
+        assert_eq!(scene(&app).prayer, "Asar 14:58");
+        assert_eq!(app.minutes_to_prayer(), Some(58));
+
+        assert_eq!(app.apply(at(20_810, 14, 57), m(0)), vec![Effect::Redraw]);
+        let began = vec![Effect::PrayerBegan, Effect::Redraw];
+        assert_eq!(app.apply(at(20_810, 14, 58), m(0)), began);
+        assert_eq!(app.apply(at(20_810, 14, 58), m(0)), vec![]);
+        assert_eq!(app.apply(at(20_810, 14, 59), m(0)), vec![Effect::Redraw]);
+        let s = scene(&app);
+        assert_eq!((s.prayer.as_str(), s.prayer_now), ("Waktu Asar", true));
+        assert_eq!(app.apply(at(20_810, 15, 8), m(0)), vec![Effect::Redraw]);
+        assert!(!scene(&app).prayer_now);
+        // Back from a sleep, on the next day.
+        assert_eq!(app.apply(at(20_811, 15, 3), m(0)), began);
+        // Too late to announce.
+        assert_eq!(app.apply(at(20_811, 18, 30), m(0)), vec![Effect::Redraw]);
+        app.apply(Event::SetFormat24h(false), m(0));
+        assert_eq!(scene(&app).prayer, "Isya 7:04 PM");
+    }
+
+    #[test]
+    fn no_announcement_at_the_start() {
+        let mut app = App::new(true, prayer::find_city("Surabaya"));
+        assert_eq!(app.apply(at(20_810, 14, 59), m(0)), vec![Effect::Redraw]);
+        assert!(scene(&app).prayer_now);
+    }
+
+    #[test]
     fn mute_click() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         app.apply(Event::Volume(Some(speaker())), m(0));
         assert_eq!(
             app.apply(Event::Click(Hit::Mute), m(0)),
@@ -440,7 +577,7 @@ mod tests {
 
     #[test]
     fn no_audio_device() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         app.apply(Event::Volume(None), m(0));
         assert_eq!(app.apply(Event::Click(Hit::Volume(0.5)), m(0)), vec![]);
         assert_eq!(app.apply(Event::Click(Hit::Mute), m(0)), vec![]);
@@ -448,7 +585,7 @@ mod tests {
 
     #[test]
     fn timer_finish() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         assert_eq!(app.apply(Event::Tick, m(24)), vec![Effect::Redraw]);
         // Still reported while hidden.
@@ -463,7 +600,7 @@ mod tests {
     #[test]
     fn timer_click_after_deadline() {
         for hit in [Hit::TimerToggle, Hit::TimerReset, Hit::TimerPreset] {
-            let mut app = App::new(true);
+            let mut app = App::new(true, None);
             app.apply(Event::Click(Hit::TimerToggle), m(0));
             assert_eq!(
                 app.apply(Event::Click(hit), m(26)),
@@ -478,7 +615,7 @@ mod tests {
 
     #[test]
     fn fullscreen_and_hidden() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         assert!(app.visible());
         let full = app.apply(Event::Fullscreen(true), m(0));
         assert_eq!(full, vec![Effect::Visibility]);
@@ -494,11 +631,11 @@ mod tests {
     fn can_reset_matches_the_click() {
         // Checks the flag, then whether a click does anything.
         fn check(app: &mut App, at: Duration, expected: bool) {
-            assert_eq!(app.scene(at, 0, 0).can_reset, expected);
+            assert_eq!(app.scene(at).can_reset, expected);
             let effects = app.apply(Event::Click(Hit::TimerReset), at);
             assert_eq!(effects == vec![Effect::Redraw], expected);
         }
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         check(&mut app, m(0), false);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         check(&mut app, m(1), true);
@@ -510,14 +647,14 @@ mod tests {
         // Idle, with the break waiting.
         app.apply(Event::Click(Hit::TimerToggle), m(3));
         app.apply(Event::Tick, m(28));
-        assert!(!app.scene(m(28), 0, 0).timer_active);
+        assert!(!app.scene(m(28)).timer_active);
         check(&mut app, m(28), true);
         check(&mut app, m(28), false);
     }
 
     #[test]
     fn resume_updates_timer_and_media() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         let resumed = app.apply(Event::Resumed, m(0));
         assert_eq!(resumed, vec![Effect::RefreshMedia]);
         app.apply(Event::Click(Hit::TimerToggle), m(0));
@@ -530,7 +667,7 @@ mod tests {
 
     #[test]
     fn device_change() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         assert_eq!(
             app.apply(Event::DefaultDeviceChanged, m(0)),
             vec![Effect::RebindVolume]
@@ -539,17 +676,17 @@ mod tests {
 
     #[test]
     fn labels() {
-        let mut app = App::new(true);
+        let mut app = App::new(true, None);
         assert_eq!(scene(&app).timer_label, "Fokus 25:00");
 
         app.apply(Event::Click(Hit::TimerToggle), m(0));
         // Time left is rounded up to whole seconds.
-        let s = app.scene(Duration::from_millis(500), 0, 0);
+        let s = app.scene(Duration::from_millis(500));
         assert_eq!(s.timer_label, "Fokus 25:00");
         assert!(s.timer_running && s.timer_active);
         assert_eq!(app.apply(Event::Click(Hit::TimerPreset), m(1)), vec![]);
         app.apply(Event::Click(Hit::TimerToggle), m(1));
-        let s = app.scene(m(9), 0, 0);
+        let s = app.scene(m(9));
         assert_eq!(s.timer_label, "Fokus 24:00");
         assert!(!s.timer_running && s.timer_active);
         assert_eq!(app.apply(Event::Click(Hit::TimerPreset), m(9)), vec![]);

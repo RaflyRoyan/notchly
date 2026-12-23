@@ -20,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTime};
 use windows::Win32::System::WindowsProgramming::QueryInterruptTime;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
@@ -36,26 +36,28 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EVENT_SYSTEM_FOREGROUND, EndMenu, GetCursorPos, GetMessageW, HWND_TOPMOST, IDC_ARROW,
     KillTimer, LoadCursorW, MA_NOACTIVATE, MSG, OBJID_WINDOW, PBT_APMRESUMEAUTOMATIC, PostMessageW,
     PostQuitMessage, RegisterClassExW, SPI_GETCLIENTAREAANIMATION, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WM_APP,
+    SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, SystemParametersInfoW, WHEEL_DELTA, WM_APP,
     WM_CAPTURECHANGED, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_PAINT, WM_POWERBROADCAST, WM_TIMECHANGE, WM_TIMER,
-    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-    WS_POPUP, WindowFromPoint,
+    WM_MOUSEACTIVATE, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WM_POWERBROADCAST, WM_TIMECHANGE,
+    WM_TIMER, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP, WindowFromPoint,
 };
 use windows::core::{BOOL, Error, Result, w};
 
+use crate::config::Config;
 pub use crate::fullscreen::is_fullscreen;
 use crate::fullscreen::{Recheck, Watcher};
 use crate::log;
+use crate::prayer::{self, Moment};
 use crate::render::Renderer;
 use crate::state::{App, Effect, Event};
-use crate::tray::{Tray, WM_MENU};
+use crate::tray::{self, MenuState, Tray, WM_MENU};
 use crate::ui::{self, Hit, Reveal, Wake, to_px};
 
 const WM_EVENTS: u32 = WM_APP + 1;
 const TIMER_ID: usize = 1;
-/// How long the pill stays open after a timer finishes.
-const FINISHED_OPEN: Duration = Duration::from_secs(5);
+/// How long the pill stays open after a timer finishes or a prayer begins.
+const ANNOUNCEMENT: Duration = Duration::from_secs(5);
 /// Wait before trying again to set up graphics.
 const RENDERER_RETRY: Duration = Duration::from_secs(1);
 
@@ -80,6 +82,20 @@ fn whole_seconds(left: Duration) -> u64 {
 /// also when the label no longer shows `shown` seconds.
 fn tick_due(left: Option<Duration>, shown: Option<u64>, visible: bool) -> bool {
     left.is_some_and(|left| left.is_zero() || (visible && shown != Some(whole_seconds(left))))
+}
+
+/// `local` to the minute. `utc` is the same time in UTC.
+fn moment(local: &SYSTEMTIME, utc: &SYSTEMTIME) -> Moment {
+    let day = |t: &SYSTEMTIME| prayer::day_number(t.wYear.into(), t.wMonth.into(), t.wDay.into());
+    let minute = |t: &SYSTEMTIME| i32::from(t.wHour) * 60 + i32::from(t.wMinute);
+    // In seconds and rounded, because the clock goes on between the two readings.
+    let seconds = |t: &SYSTEMTIME| minute(t) * 60 + i32::from(t.wSecond);
+    let ahead = (day(local) - day(utc)) * 86_400 + seconds(local) - seconds(utc);
+    Moment {
+        day: day(local),
+        minute: minute(local) as u32,
+        utc_offset: (ahead + 30).div_euclid(60),
+    }
 }
 
 /// The window area without the transparent bottom corners, so that they do not
@@ -121,7 +137,8 @@ impl Window {
     /// Creates and shows the pill. Renders in software (WARP) to stay within the
     /// RAM limit; `--hardware` on the command line uses the GPU. See
     /// `docs/measurements.md`.
-    pub fn open(format_24h: bool) -> Result<Window> {
+    pub fn open(config: &Config) -> Result<Window> {
+        let city = config.city.as_deref().and_then(prayer::find_city);
         let warp = !std::env::args_os().any(|arg| arg == "--hardware");
 
         // SAFETY: plain Win32 calls on the UI thread; every pointer passed refers
@@ -175,11 +192,10 @@ impl Window {
                 recheck: Recheck::default(),
                 events: receiver,
                 outside: Box::new(|_| {}),
-                app: App::new(format_24h),
+                app: App::new(config.format_24h, city),
                 reveal: Reveal::new(animate.as_bool()),
                 shown: false,
                 size: None,
-                minute: (0, 0),
                 second: None,
                 retry: None,
                 drawn: 0.0,
@@ -293,6 +309,8 @@ enum Input {
     MouseDown(i32, i32),
     MouseUp(i32, i32),
     MouseLeave,
+    /// In notches, up is positive.
+    Wheel(f32),
     CaptureLost,
 }
 
@@ -323,9 +341,14 @@ fn queue(input: Input) {
 /// Runs the tray menu. `UI` stays available, so everything else goes on meanwhile.
 fn open_menu(sink: &EventSink) {
     let Some(ui) = UI.take() else { return };
-    let (hidden, format_24h) = (ui.app.hidden(), ui.app.format_24h());
+    let state = MenuState {
+        hidden: ui.app.hidden(),
+        autostart: tray::autostart(),
+        format_24h: ui.app.format_24h(),
+        city: ui.app.city(),
+    };
     UI.set(Some(ui));
-    with_tray(|tray| tray.open_menu(hidden, format_24h, sink));
+    with_tray(|tray| tray.open_menu(state, sink));
 }
 
 /// `None` without a tray.
@@ -354,6 +377,8 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => Input::MouseDown(x, y),
         WM_LBUTTONUP => Input::MouseUp(x, y),
         WM_MOUSELEAVE => Input::MouseLeave,
+        // Windows sends it to the window under the pointer.
+        WM_MOUSEWHEEL => Input::Wheel((wparam.0 >> 16) as i16 as f32 / WHEEL_DELTA as f32),
         WM_CAPTURECHANGED => Input::CaptureLost,
         WM_DPICHANGED => Input::Dpi(wparam.0 as u32 & 0xFFFF),
         WM_DISPLAYCHANGE => Input::ScreenChanged,
@@ -416,8 +441,6 @@ struct Ui {
     shown: bool,
     /// Current window size in DIP; `None` if it has to be set again.
     size: Option<(f32, f32)>,
-    /// Hour and minute at the last update.
-    minute: (u16, u16),
     /// Seconds left at the last tick of a running timer.
     second: Option<u64>,
     /// When to redraw after the renderer failed.
@@ -510,6 +533,12 @@ impl Ui {
                     self.hover(now);
                 }
             }
+            Input::Wheel(notches) => {
+                // During a drag the pointer decides.
+                if !self.dragging {
+                    self.apply(Event::Scroll(notches), now);
+                }
+            }
             Input::CaptureLost => {
                 if self.dragging {
                     self.pointer = self.find_pointer();
@@ -536,10 +565,9 @@ impl Ui {
             self.apply(Event::Tick, now);
             self.second = left.map(whole_seconds);
         }
-        if self.minute != (time.wHour, time.wMinute) {
-            self.minute = (time.wHour, time.wMinute);
-            self.dirty = true;
-        }
+        // SAFETY: no arguments.
+        let utc = unsafe { GetSystemTime() };
+        self.apply(Event::Time(moment(time, &utc)), now);
         if self.retry.is_some_and(|at| at <= now) {
             self.retry = None;
             self.dirty = true;
@@ -558,12 +586,12 @@ impl Ui {
             Effect::Redraw => self.dirty = true,
             // `update` follows `App::visible`.
             Effect::Visibility => {}
-            Effect::TimerFinished => {
+            Effect::TimerFinished | Effect::PrayerBegan => {
                 // SAFETY: the alias is a static string.
                 let _ =
                     unsafe { PlaySoundW(w!("SystemNotification"), None, SND_ALIAS | SND_ASYNC) };
                 if self.app.visible() {
-                    self.reveal.open_for(now, FINISHED_OPEN);
+                    self.reveal.open_for(now, ANNOUNCEMENT);
                 }
             }
             Effect::Media(_)
@@ -578,12 +606,17 @@ impl Ui {
     /// after every input.
     fn update(&mut self, now: Duration, time: &SYSTEMTIME, paint: bool) {
         let recheck = self.recheck.due().map(|at| at.saturating_sub(now));
+        let into_minute =
+            Duration::from_millis(u64::from(time.wSecond) * 1000 + u64::from(time.wMilliseconds));
         if !self.app.visible() {
             if self.shown {
                 self.hide(now);
             }
-            // Only the end of a timer and the fullscreen check matter now.
-            let next = [self.app.timer_left(now), recheck];
+            // Only the timer, the prayers and the fullscreen check matter now.
+            let prayer = self.app.minutes_to_prayer().map(|minutes| {
+                Duration::from_secs(u64::from(minutes) * 60).saturating_sub(into_minute)
+            });
+            let next = [self.app.timer_left(now), prayer, recheck];
             self.wake_in(next.into_iter().flatten().min());
             return;
         }
@@ -614,8 +647,7 @@ impl Ui {
             let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
         }
 
-        let into_minute = u64::from(time.wSecond) * 1000 + u64::from(time.wMilliseconds);
-        let mut next = Duration::from_millis(60_000_u64.saturating_sub(into_minute));
+        let mut next = Duration::from_secs(60).saturating_sub(into_minute);
         if let Wake::At(at) = wake {
             next = next.min(at.saturating_sub(now));
         }
@@ -654,8 +686,7 @@ impl Ui {
     }
 
     fn draw(&mut self, progress: f32, width: f32, now: Duration) {
-        let (hour, minute) = self.minute;
-        let scene = self.app.scene(now, hour.into(), minute.into());
+        let scene = self.app.scene(now);
         // Drawing fails when the graphics device is lost (`DXGI_ERROR_DEVICE_REMOVED`,
         // `DXGI_ERROR_DEVICE_RESET`, `D2DERR_RECREATE_TARGET`). Any failure gets
         // one new renderer right away, then one per frame or `RENDERER_RETRY`.
@@ -903,6 +934,29 @@ mod tests {
         assert!(tick_due(Some(ms(1200)), Some(5), true));
         assert!(tick_due(Some(ms(4000)), None, true));
         assert!(tick_due(Some(ms(0)), Some(1), true));
+    }
+
+    #[test]
+    fn moment_knows_the_offset_across_midnight() {
+        let time = |day, hour, minute, second| SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: day,
+            wHour: hour,
+            wMinute: minute,
+            wSecond: second,
+            ..Default::default()
+        };
+        let expected = |day, minute, utc_offset| Moment {
+            day,
+            minute,
+            utc_offset,
+        };
+        // The clock went on by a second between the readings.
+        let early = moment(&time(23, 3, 48, 59), &time(22, 20, 49, 0));
+        assert_eq!(early, expected(20_810, 228, 420));
+        let west = moment(&time(22, 22, 0, 0), &time(23, 3, 30, 0));
+        assert_eq!(west, expected(20_809, 1320, -330));
     }
 
     #[test]

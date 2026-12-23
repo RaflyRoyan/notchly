@@ -379,6 +379,9 @@ impl Renderer {
             &at(ui::CLOCK),
             paint(WHITE),
         );
+        let color = if scene.prayer_now { ACCENT } else { MUTED };
+        let area = at(ui::PRAYER);
+        self.text(&scene.prayer, &fonts.body, TRAILING, &area, paint(color));
         button(icon::PREV, ui::PREV, scene.can_prev);
         button(play_or_pause(scene.playing), ui::PLAY, scene.can_toggle);
         button(icon::NEXT, ui::NEXT, scene.can_next);

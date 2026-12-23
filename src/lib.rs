@@ -3,6 +3,7 @@ pub mod config;
 mod fullscreen;
 pub mod log;
 pub mod media;
+pub mod prayer;
 pub mod render;
 pub mod state;
 pub mod timer;

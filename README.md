@@ -1,7 +1,7 @@
 # Notchly
 
 Notch kecil untuk Windows: pil hitam di tengah atas layar yang berisi jam, kontrol
-musik, volume, dan timer/Pomodoro. Ditulis dengan Rust sebagai aplikasi Win32
+musik, volume, timer/Pomodoro, dan jadwal shalat. Ditulis dengan Rust sebagai aplikasi Win32
 biasa, tanpa WebView dan tanpa akses internet. Hasilnya satu file `.exe`.
 
 Notchly dibuat untuk pemakaian pribadi. Idenya terinspirasi dari Poni, tetapi
@@ -36,11 +36,16 @@ setelah mouse keluar. Notchly hanya dikendalikan dengan mouse.
   "Tidak ada musik".
 - **Volume:** klik atau tarik slider untuk mengatur perangkat output default.
   Klik ikon speaker untuk mute. Menaikkan slider saat mute menyalakan suara lagi.
+- **Scroll:** putar roda mouse di atas pil untuk mengubah volume, 2% per langkah.
 - **Timer:** klik tulisan timer untuk memilih Pomodoro (25/5 menit) atau 5, 10,
   15, dan 30 menit. Pilihan hanya bisa diganti saat timer tidak berjalan dan tidak
   dijeda. Ada tombol mulai/jeda dan reset. Saat waktu habis, suara notifikasi
   Windows diputar dan pil membuka 5 detik (kalau pil sedang tidak disembunyikan).
   Fase Pomodoro berikutnya harus dimulai sendiri.
+- **Jadwal shalat:** pilih kota di menu tray. Pil yang terbuka menampilkan waktu
+  shalat berikutnya. Saat waktunya masuk, suara notifikasi Windows diputar, pil
+  membuka 5 detik, dan tulisan "Waktu ..." tampil selama 10 menit. Kalau pil sedang
+  tersembunyi, hanya suaranya yang diputar.
 
 Klik ikon Notchly di tray (klik kiri atau kanan) untuk membuka menu:
 
@@ -49,6 +54,7 @@ Klik ikon Notchly di tray (klik kiri atau kanan) untuk membuka menu:
 | Sembunyikan / Tampilkan | Menyembunyikan atau menampilkan pil |
 | Jalankan saat Windows menyala | Autostart, mati secara default. Tidak tercentang juga kalau dimatikan di Task Manager |
 | Format 24 jam | Jam 24 atau 12 jam |
+| Jadwal shalat | Memilih kota, atau "Mati" (default) |
 | Keluar | Menutup Notchly |
 
 Pil juga tersembunyi sendiri saat ada aplikasi fullscreen di monitor utama.
@@ -64,7 +70,7 @@ RAM, di atas target 30 MB. Autostart tidak menyertakan argumen ini.
 
 | Apa | Di mana | Kapan dibuat |
 |---|---|---|
-| Pengaturan | `%APPDATA%\Notchly\config.toml` | Saat format jam diganti |
+| Pengaturan | `%APPDATA%\Notchly\config.toml` | Saat format jam atau kota diganti |
 | Log error, maksimal 1 MB | `%APPDATA%\Notchly\notchly.log` | Saat ada error |
 | Autostart | Nilai `Notchly` di `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` | Saat autostart dinyalakan |
 
@@ -100,6 +106,9 @@ Rincian dan cara ukur ada di [docs/measurements.md](docs/measurements.md).
 
 ## Batasan yang diketahui
 
+- Jadwal shalat dihitung tanpa internet untuk pusat kota, memakai sudut Kemenag.
+  Dibanding 90 waktu resmi (6 kota, 3 tanggal), 83 sama persis dan 7 berbeda
+  1 menit. Waktunya mengikuti zona waktu PC.
 - Pil hanya muncul di monitor utama.
 - Pil selalu di atas, jadi klik pada area yang tertutup pil (misalnya bagian
   tengah title bar) masuk ke Notchly. Aplikasi notch lain memakai tempat yang
