@@ -1,10 +1,12 @@
 mod backoff;
 pub mod config;
 mod fullscreen;
+mod hijri;
 pub mod log;
 pub mod media;
 pub mod prayer;
 pub mod render;
+pub mod screen;
 pub mod state;
 pub mod stats;
 pub mod timer;

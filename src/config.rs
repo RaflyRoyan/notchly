@@ -21,6 +21,12 @@ pub struct Config {
     pub prayer_sound: bool,
     /// CPU and memory use on the closed pill.
     pub show_stats: bool,
+    pub show_hijri: bool,
+    /// Days to add to the calculated Hijri date.
+    pub hijri_correction: i32,
+    /// The monitor for the pill, such as `\\.\DISPLAY1`; without one, or while it is not
+    /// connected, the primary monitor.
+    pub monitor: Option<String>,
     /// Length of the last timer that was started; without one it is a Pomodoro.
     pub timer_minutes: Option<u32>,
 }
@@ -33,6 +39,9 @@ impl Default for Config {
             reminder_minutes: 10,
             prayer_sound: true,
             show_stats: true,
+            show_hijri: true,
+            hijri_correction: 0,
+            monitor: None,
             timer_minutes: None,
         }
     }
@@ -102,6 +111,9 @@ mod tests {
             reminder_minutes: 0,
             prayer_sound: false,
             show_stats: false,
+            show_hijri: false,
+            hijri_correction: -1,
+            monitor: Some(r"\\.\DISPLAY2".into()),
             timer_minutes: Some(45),
         };
         for config in [changed, Config::default()] {

@@ -31,6 +31,7 @@ use crate::backoff::Backoff;
 use crate::config::Config;
 use crate::log;
 use crate::prayer::CITIES;
+use crate::screen::Choice;
 use crate::state::Event;
 use crate::window::EventSink;
 
@@ -56,6 +57,7 @@ pub struct MenuState {
     pub hidden: bool,
     pub autostart: bool,
     pub config: Config,
+    pub monitors: Vec<Choice>,
 }
 
 #[derive(Debug, PartialEq)]
@@ -73,10 +75,23 @@ const QUIT: i32 = 4;
 const NO_CITY: i32 = 5;
 const STATS: i32 = 6;
 const PRAYER_SOUND: i32 = 7;
+const NO_HIJRI: i32 = 8;
+const PRIMARY_MONITOR: i32 = 9;
+/// The first of `CORRECTIONS`; the others follow.
+const FIRST_CORRECTION: i32 = 10;
 /// The first of `REMINDERS`; the others follow.
 const FIRST_REMINDER: i32 = 20;
 /// The first of `CITIES`; the others follow.
 const FIRST_CITY: i32 = 100;
+/// The first of `MenuState::monitors`.
+const FIRST_MONITOR: i32 = 200;
+
+/// Days to add to the Hijri date.
+const CORRECTIONS: [(i32, PCWSTR); 3] = [
+    (0, w!("Sesuai hitungan")),
+    (1, w!("Tambah 1 hari")),
+    (-1, w!("Kurangi 1 hari")),
+];
 
 /// Minutes before a prayer.
 const REMINDERS: [(u32, PCWSTR); 5] = [
@@ -98,12 +113,22 @@ fn action(id: i32, state: &MenuState) -> Option<MenuAction> {
         STATS => config.show_stats = !config.show_stats,
         PRAYER_SOUND => config.prayer_sound = !config.prayer_sound,
         NO_CITY => config.city = None,
+        NO_HIJRI => config.show_hijri = false,
+        PRIMARY_MONITOR => config.monitor = None,
+        FIRST_MONITOR.. => {
+            let monitor = state.monitors.get((id - FIRST_MONITOR) as usize)?;
+            config.monitor = Some(monitor.name.clone());
+        }
         FIRST_CITY.. => {
             let city = CITIES.get((id - FIRST_CITY) as usize)?;
             config.city = Some(city.name.to_owned());
         }
         FIRST_REMINDER.. => {
             config.reminder_minutes = REMINDERS.get((id - FIRST_REMINDER) as usize)?.0;
+        }
+        FIRST_CORRECTION.. => {
+            config.hijri_correction = CORRECTIONS.get((id - FIRST_CORRECTION) as usize)?.0;
+            config.show_hijri = true;
         }
         _ => return None,
     }
@@ -349,6 +374,50 @@ unsafe fn add_prayer_menus(menu: HMENU, config: &Config) -> Result<()> {
     }
 }
 
+/// Appends the submenu with the Hijri date to `menu`.
+unsafe fn add_hijri_menu(menu: HMENU, config: &Config) -> Result<()> {
+    let off = (checked(!config.show_hijri), NO_HIJRI, Some("Mati".into()));
+    let corrections = CORRECTIONS
+        .iter()
+        .zip(FIRST_CORRECTION..)
+        .map(|(item, id)| {
+            let chosen = config.show_hijri && config.hijri_correction == item.0;
+            // SAFETY: the text is static.
+            (checked(chosen), id, Some(unsafe { item.1.to_hstring() }))
+        });
+    let items = [off, (MF_SEPARATOR, 0, None)]
+        .into_iter()
+        .chain(corrections);
+    // SAFETY: the title is static.
+    unsafe { add_submenu(menu, MF_STRING, w!("Tanggal Hijriah"), items) }
+}
+
+/// Appends the submenu with the monitors to `menu`, if there is a choice.
+unsafe fn add_monitor_menu(menu: HMENU, state: &MenuState) -> Result<()> {
+    let chosen = state.config.monitor.as_deref();
+    if state.monitors.len() < 2 && chosen.is_none() {
+        return Ok(());
+    }
+    let primary = (
+        checked(chosen.is_none()),
+        PRIMARY_MONITOR,
+        Some("Monitor utama".into()),
+    );
+    let monitors = state
+        .monitors
+        .iter()
+        .zip(FIRST_MONITOR..)
+        .map(|(monitor, id)| {
+            let flags = checked(chosen == Some(&monitor.name));
+            (flags, id, Some(monitor.label().into()))
+        });
+    let items = [primary, (MF_SEPARATOR, 0, None)]
+        .into_iter()
+        .chain(monitors);
+    // SAFETY: the title is static.
+    unsafe { add_submenu(menu, MF_STRING, w!("Monitor"), items) }
+}
+
 unsafe fn track_menu(owner: HWND, at: POINT, state: &MenuState) -> Result<i32> {
     let toggle = if state.hidden {
         w!("Tampilkan")
@@ -373,6 +442,8 @@ unsafe fn track_menu(owner: HWND, at: POINT, state: &MenuState) -> Result<i32> {
                 add(checked(state.config.show_stats), STATS, text)
             })
             .and_then(|()| add_prayer_menus(menu, &state.config))
+            .and_then(|()| add_hijri_menu(menu, &state.config))
+            .and_then(|()| add_monitor_menu(menu, state))
             .and_then(|()| add(MF_SEPARATOR, 0, PCWSTR::null()))
             .and_then(|()| add(MF_STRING, QUIT, w!("Keluar")))
             .and_then(|()| {
@@ -543,8 +614,14 @@ mod tests {
                     format_24h: on,
                     show_stats: on,
                     prayer_sound: on,
+                    show_hijri: false,
                     ..Config::default()
                 },
+                monitors: vec![Choice {
+                    name: "DISPLAY2".into(),
+                    width: 1920,
+                    height: 1080,
+                }],
             };
             let act = |id| action(id, &state);
             let config = |id| match act(id) {
@@ -561,6 +638,14 @@ mod tests {
             assert_eq!(act(FIRST_REMINDER + 5), None);
             assert_eq!(act(QUIT), Some(MenuAction::Quit));
             assert_eq!(config(NO_CITY).city, None);
+            let hijri = |id| (config(id).show_hijri, config(id).hijri_correction);
+            assert_eq!(hijri(NO_HIJRI), (false, 0));
+            assert_eq!(hijri(FIRST_CORRECTION), (true, 0));
+            assert_eq!(hijri(FIRST_CORRECTION + 2), (true, -1));
+            assert_eq!(act(FIRST_CORRECTION + 3), None);
+            assert_eq!(config(PRIMARY_MONITOR).monitor, None);
+            assert_eq!(config(FIRST_MONITOR).monitor.as_deref(), Some("DISPLAY2"));
+            assert_eq!(act(FIRST_MONITOR + 1), None);
             let last = FIRST_CITY + CITIES.len() as i32 - 1;
             assert_eq!(config(last).city.as_deref(), Some("Yogyakarta"));
             assert_eq!(act(last + 1), None);
@@ -600,6 +685,42 @@ mod tests {
             assert!(flags & MF_CHECKED.0 != 0);
             DestroyMenu(menu).unwrap();
         }
+    }
+
+    #[test]
+    fn monitors_are_in_the_menu_if_there_is_a_choice() {
+        use windows::Win32::UI::WindowsAndMessaging::{GetMenuItemCount, GetSubMenu};
+        let monitor = |name: &str| Choice {
+            name: name.into(),
+            width: 1920,
+            height: 1080,
+        };
+        let count = |names: &[&str], chosen: Option<&str>| {
+            let state = MenuState {
+                hidden: false,
+                autostart: false,
+                config: Config {
+                    monitor: chosen.map(Into::into),
+                    ..Config::default()
+                },
+                monitors: names.iter().map(|name| monitor(name)).collect(),
+            };
+            // SAFETY: the menu is created, queried and destroyed here.
+            unsafe {
+                let menu = CreatePopupMenu().unwrap();
+                add_monitor_menu(menu, &state).unwrap();
+                let items = match GetMenuItemCount(Some(menu)) {
+                    0 => 0,
+                    _ => GetMenuItemCount(Some(GetSubMenu(menu, 0))),
+                };
+                DestroyMenu(menu).unwrap();
+                items
+            }
+        };
+        assert_eq!(count(&["1"], None), 0);
+        assert_eq!(count(&["1", "2"], None), 4);
+        // The chosen one is not connected; the way back must stay.
+        assert_eq!(count(&["1"], Some("2")), 3);
     }
 
     #[test]

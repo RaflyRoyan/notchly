@@ -49,6 +49,7 @@ setelah mouse keluar. Notchly hanya dikendalikan dengan mouse.
   waktunya masuk: suara notifikasi Windows diputar dan pil membuka 5 detik. Tulisan
   "Waktu ..." tampil selama 10 menit. Kalau pil sedang
   tersembunyi, hanya suaranya yang diputar.
+- **Tanggal Hijriah** tampil di pil yang terbuka.
 
 Klik ikon Notchly di tray (klik kiri atau kanan) untuk membuka menu:
 
@@ -60,9 +61,11 @@ Klik ikon Notchly di tray (klik kiri atau kanan) untuk membuka menu:
 | Tampilkan CPU dan RAM | Pemakaian CPU dan RAM di pil kecil, nyala secara default |
 | Jadwal shalat | Memilih kota, atau "Mati" (default) |
 | Pengingat shalat | 5, 10, 15, atau 30 menit sebelumnya, atau hanya saat waktunya masuk. Bunyi bisa dimatikan |
+| Tanggal Hijriah | Mati, sesuai hitungan, atau dikoreksi 1 hari |
+| Monitor | Monitor untuk pil. Hanya ada kalau monitor lebih dari satu |
 | Keluar | Menutup Notchly |
 
-Pil juga tersembunyi sendiri saat ada aplikasi fullscreen di monitor utama.
+Pil juga tersembunyi sendiri saat ada aplikasi fullscreen di monitor yang sama.
 Menjalankan Notchly dua kali tidak membuka pil kedua.
 
 ### `--hardware`
@@ -116,7 +119,11 @@ Rincian dan cara ukur ada di [docs/measurements.md](docs/measurements.md).
 - Jadwal shalat dihitung tanpa internet untuk pusat kota, memakai sudut Kemenag.
   Dibanding 90 waktu resmi (6 kota, 3 tanggal), 83 sama persis dan 7 berbeda
   1 menit. Waktunya mengikuti zona waktu PC.
-- Pil hanya muncul di monitor utama.
+- Pil hanya muncul di satu monitor. Kalau monitor yang dipilih dilepas, pil pindah
+  ke monitor utama sampai monitor itu tersambung lagi.
+- Tanggal Hijriah dihitung dengan kriteria MABIMS dan cocok dengan 15 tanggal
+  penetapan Kemenag dari 2023 sampai 2026. Hasil sidang isbat tetap bisa berbeda;
+  pakai koreksi di menu. Tanggal berganti pada tengah malam, bukan saat Maghrib.
 - Pil selalu di atas, jadi klik pada area yang tertutup pil (misalnya bagian
   tengah title bar) masuk ke Notchly. Aplikasi notch lain memakai tempat yang
   sama dan akan bertumpuk.

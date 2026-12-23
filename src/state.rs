@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use crate::config::Config;
+use crate::hijri;
 use crate::prayer::{self, City, Moment, Prayer};
 use crate::stats::Stats;
 use crate::timer::{Phase, Status, Timer};
@@ -82,6 +83,8 @@ pub enum Effect {
     },
     /// `config()` changed.
     SaveSettings,
+    /// Another monitor was chosen.
+    MoveToMonitor,
 }
 
 /// Volume per notch of the mouse wheel, as on the taskbar.
@@ -108,6 +111,8 @@ pub struct Scene {
     pub prayer: String,
     /// It just began or begins soon.
     pub prayer_due: bool,
+    /// Empty if it is turned off.
+    pub hijri: String,
     /// CPU and memory use, if they are turned on.
     pub stats: Option<String>,
 }
@@ -159,11 +164,15 @@ impl App {
             Event::Stats(stats) => return redraw_if(replace(&mut self.stats, Some(stats))),
             Event::Configure(mut config) => {
                 config.timer_minutes = self.config.timer_minutes;
-                return if replace(&mut self.config, config) {
-                    vec![Effect::SaveSettings, Effect::Redraw]
-                } else {
-                    vec![]
-                };
+                let moved = config.monitor != self.config.monitor;
+                let mut effects = vec![];
+                if replace(&mut self.config, config) {
+                    effects = vec![Effect::SaveSettings, Effect::Redraw];
+                }
+                if moved {
+                    effects.push(Effect::MoveToMonitor);
+                }
+                return effects;
             }
             Event::ScrollTimer(notches) => return self.scroll_timer(notches),
             Event::Time(time) => return self.set_time(time),
@@ -238,6 +247,12 @@ impl App {
             }
             _ => String::new(),
         };
+        let hijri = match self.time {
+            Some(time) if self.config.show_hijri => {
+                hijri::format(time.day + self.config.hijri_correction)
+            }
+            _ => String::new(),
+        };
         let stats = self.config.show_stats.then(|| match self.stats {
             Some(Stats { cpu, ram }) => format!("CPU {cpu}%   RAM {ram}%"),
             None => "CPU {2013}   RAM {2013}".to_owned(),
@@ -272,6 +287,7 @@ impl App {
             can_reset: self.can_reset(),
             prayer,
             prayer_due: due.is_some(),
+            hijri,
             stats,
         }
     }
@@ -688,6 +704,37 @@ mod tests {
         assert_eq!(app.config().timer_minutes, Some(23));
         let next = App::new(app.config().clone());
         assert_eq!(scene(&next).timer_label, "Timer 23:00");
+    }
+
+    #[test]
+    fn hijri_date_can_be_corrected() {
+        let mut app = app();
+        assert_eq!(scene(&app).hijri, "");
+        app.apply(at(20_810, 14, 5), m(0));
+        assert_eq!(scene(&app).hijri, "13 Rajab 1448 H");
+        let mut with = |show_hijri, hijri_correction| {
+            let config = Config {
+                show_hijri,
+                hijri_correction,
+                ..Config::default()
+            };
+            app.apply(Event::Configure(config), m(0));
+            scene(&app).hijri
+        };
+        assert_eq!(with(true, -1), "12 Rajab 1448 H");
+        assert_eq!(with(false, 0), "");
+    }
+
+    #[test]
+    fn choosing_a_monitor_moves_the_pill() {
+        let mut app = app();
+        let config = Config {
+            monitor: Some("DISPLAY2".into()),
+            ..Config::default()
+        };
+        let moved = vec![Effect::SaveSettings, Effect::Redraw, Effect::MoveToMonitor];
+        assert_eq!(app.apply(Event::Configure(config.clone()), m(0)), moved);
+        assert_eq!(app.apply(Event::Configure(config), m(0)), vec![]);
     }
 
     #[test]

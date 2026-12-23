@@ -100,11 +100,16 @@ pub fn day_number(year: i32, month: u32, day: u32) -> i32 {
     days + (153 * month + 2) / 5 + day as i32 - 1 - 719_468
 }
 
+/// Mean longitude of the sun in degrees. `days` counts from the epoch J2000.
+pub(crate) fn mean_longitude(days: f64) -> f64 {
+    (280.459 + 0.985_647_36 * days).rem_euclid(360.0)
+}
+
 /// Declination of the sun in radians, and the equation of time in hours.
 /// `days` counts from the epoch J2000.
-fn sun(days: f64) -> (f64, f64) {
+pub(crate) fn sun(days: f64) -> (f64, f64) {
     let anomaly = (357.529 + 0.985_600_28 * days).to_radians();
-    let mean = (280.459 + 0.985_647_36 * days).rem_euclid(360.0);
+    let mean = mean_longitude(days);
     let longitude = (mean + 1.915 * anomaly.sin() + 0.020 * (2.0 * anomaly).sin()).to_radians();
     let tilt = (23.439 - 0.000_000_36 * days).to_radians();
     let ascension = (tilt.cos() * longitude.sin()).atan2(longitude.cos());

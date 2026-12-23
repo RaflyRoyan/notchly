@@ -386,6 +386,8 @@ impl Renderer {
         let color = if scene.prayer_due { ACCENT } else { MUTED };
         let area = at(ui::PRAYER);
         self.text(&scene.prayer, &fonts.body, TRAILING, &area, paint(color));
+        let area = at(ui::HIJRI);
+        self.text(&scene.hijri, &fonts.body, TRAILING, &area, paint(MUTED));
         button(icon::PREV, ui::PREV, scene.can_prev);
         button(play_or_pause(scene.playing), ui::PLAY, scene.can_toggle);
         button(icon::NEXT, ui::NEXT, scene.can_next);

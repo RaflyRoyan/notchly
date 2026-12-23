@@ -14,8 +14,7 @@ use windows::Win32::Foundation::{
 };
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::Graphics::Gdi::{
-    CreateRoundRectRgn, DeleteObject, GetMonitorInfoW, HMONITOR, HRGN, InvalidateRect,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MonitorFromPoint, ScreenToClient, SetWindowRgn,
+    CreateRoundRectRgn, DeleteObject, HRGN, InvalidateRect, ScreenToClient, SetWindowRgn,
     ValidateRect,
 };
 use windows::Win32::Media::Audio::{PlaySoundW, SND_ALIAS, SND_ASYNC};
@@ -25,8 +24,7 @@ use windows::Win32::System::WindowsProgramming::QueryInterruptTime;
 use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
 use windows::Win32::UI::Controls::WM_MOUSELEAVE;
 use windows::Win32::UI::HiDpi::{
-    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
-    SetProcessDpiAwarenessContext,
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     ReleaseCapture, SetCapture, TME_LEAVE, TRACKMOUSEEVENT, TrackMouseEvent,
@@ -50,6 +48,7 @@ use crate::fullscreen::{Recheck, Watcher};
 use crate::log;
 use crate::prayer::{self, Moment};
 use crate::render::Renderer;
+use crate::screen::{self, Screen};
 use crate::state::{App, Effect, Event};
 use crate::stats::Sampler;
 use crate::tray::{self, MenuState, Tray, WM_MENU};
@@ -148,7 +147,7 @@ impl Window {
         unsafe {
             SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2)?;
 
-            let screen = Screen::primary()?;
+            let screen = Screen::find(config.monitor.as_deref())?;
             let instance = GetModuleHandleW(None)?;
             let class = WNDCLASSEXW {
                 cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -261,34 +260,6 @@ impl Window {
     }
 }
 
-/// The primary monitor.
-struct Screen {
-    monitor: HMONITOR,
-    area: RECT,
-    dpi: u32,
-}
-
-impl Screen {
-    fn primary() -> Result<Screen> {
-        // SAFETY: every pointer passed refers to a local that outlives the call.
-        unsafe {
-            let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
-            let mut info = MONITORINFO {
-                cbSize: size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            GetMonitorInfoW(monitor, &mut info).ok()?;
-            let (mut dpi, mut dpi_y) = (96, 96);
-            GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y)?;
-            Ok(Screen {
-                monitor,
-                area: info.rcMonitor,
-                dpi,
-            })
-        }
-    }
-}
-
 /// Time since boot, including sleep. The only source of `now`.
 fn clock() -> Duration {
     // SAFETY: no arguments. The unit is 100 ns.
@@ -349,6 +320,7 @@ fn open_menu(sink: &EventSink) {
         hidden: ui.app.hidden(),
         autostart: tray::autostart(),
         config: ui.app.config().clone(),
+        monitors: screen::choices(),
     };
     UI.set(Some(ui));
     with_tray(|tray| tray.open_menu(&state, sink));
@@ -491,13 +463,7 @@ impl Ui {
                 self.check_fullscreen(now);
                 self.recheck.changed(now);
             }
-            Input::ScreenChanged => {
-                if let Ok(screen) = Screen::primary() {
-                    self.set_dpi(screen.dpi);
-                    self.screen = screen;
-                }
-                self.check_fullscreen(now);
-            }
+            Input::ScreenChanged => self.find_screen(now),
             Input::Dpi(dpi) => self.set_dpi(dpi),
             Input::MouseMove(x, y) => {
                 self.point_at(x, y, now);
@@ -614,6 +580,7 @@ impl Ui {
                 let saved = config::save(&config::dir(), self.app.config());
                 log::checked("Menyimpan pengaturan", saved);
             }
+            Effect::MoveToMonitor => self.find_screen(now),
             Effect::TimerFinished | Effect::PrayerReminder { .. } => {
                 if effect != (Effect::PrayerReminder { sound: false }) {
                     // SAFETY: the alias is a static string.
@@ -795,6 +762,15 @@ impl Ui {
         // `WM_MOUSELEAVE` may not come for a hidden window. Last, because
         // `end_drag` starts tracking.
         self.tracking = false;
+    }
+
+    /// Goes to the chosen monitor.
+    fn find_screen(&mut self, now: Duration) {
+        if let Ok(screen) = Screen::find(self.app.config().monitor.as_deref()) {
+            self.set_dpi(screen.dpi);
+            self.screen = screen;
+        }
+        self.check_fullscreen(now);
     }
 
     fn set_dpi(&mut self, dpi: u32) {

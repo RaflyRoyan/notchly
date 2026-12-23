@@ -35,6 +35,8 @@ pub const PLAY: Rect = Rect::new(190.0, 56.0, 28.0, 28.0);
 pub const NEXT: Rect = Rect::new(230.0, 56.0, 28.0, 28.0);
 /// Next to the buttons.
 pub const PRAYER: Rect = Rect::new(264.0, 60.0, 144.0, 20.0);
+/// Below the buttons.
+pub const HIJRI: Rect = Rect::new(208.0, 85.0, 200.0, 18.0);
 pub const MUTE: Rect = Rect::new(12.0, 108.0, 28.0, 28.0);
 pub const SLIDER: Rect = Rect::new(48.0, 108.0, 132.0, 28.0);
 pub const TIMER_LABEL: Rect = Rect::new(208.0, 108.0, 120.0, 28.0);
@@ -314,7 +316,7 @@ mod tests {
             );
             assert_eq!(hit_test(rect.x, rect.y + rect.h), None);
         }
-        for rect in [COVER, TITLE, ARTIST, CLOCK, PRAYER] {
+        for rect in [COVER, TITLE, ARTIST, CLOCK, PRAYER, HIJRI] {
             assert_eq!(hit_test(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), None);
         }
     }
