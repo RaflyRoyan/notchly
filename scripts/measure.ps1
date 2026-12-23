@@ -2,7 +2,9 @@
 # Child processes are included, so WebView2 based apps are counted in full.
 param(
     [Parameter(Mandatory)][string]$ProcessName,
-    [int]$IdleSeconds = 300
+    [int]$IdleSeconds = 300,
+    # Child programs the app only launched, such as devenv.exe. Their children are skipped too.
+    [string[]]$Exclude = @()
 )
 
 $ErrorActionPreference = 'Stop'
@@ -23,6 +25,7 @@ function Get-ProcessTree {
         foreach ($child in $all) {
             # The creation date check rejects reused parent process ids.
             if ($child.ParentProcessId -eq $parent.ProcessId -and
+                $Exclude -notcontains $child.Name -and
                 -not $tree.ContainsKey($child.ProcessId) -and
                 $child.CreationDate -ge $parent.CreationDate) {
                 $tree[$child.ProcessId] = $child

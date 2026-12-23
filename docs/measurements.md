@@ -148,3 +148,47 @@ sedang tampil. `measure.ps1 -IdleSeconds 5` (sampel CPU 60 detik).
 
 - RAM hampir sama dengan Task 7 (4,40 MB). `.exe` naik dari 0,32 menjadi 0,51 MB.
 - Angka berasal dari satu run.
+
+## Task 9: hasil akhir dan perbandingan dengan Poni (2026-12-23)
+
+PC yang sama seperti Task 1, mode WARP, monitor 1920 x 1080, skala 100%.
+Kode Notchly: commit 2f69801.
+
+### Cara ukur
+
+`measure.ps1` dijalankan bersamaan untuk Notchly dan Poni (sampel CPU 60 detik).
+Layar terkunci selama kedua run. Notchly baru dijalankan; Poni sudah berjalan
+sejak hari sebelumnya.
+
+- Run 1: diam 300 detik, tanpa pengecualian.
+- Run 2: diam 5 detik, Poni dengan `-Exclude devenv.exe,PerfWatson2.exe`.
+
+### Hasil
+
+| Run | Aplikasi | Proses | RAM (MB) | CPU (%) | `.exe` (MB) |
+|---|---|---|---|---|---|
+| 1 | Notchly | 1 | 4,36 | 0,0000 | 0,52 |
+| 1 | Poni, termasuk Visual Studio | 18 | 2.109,93 | 0,5057 | 16,63 |
+| 2 | Notchly | 1 | 4,26 | 0,0000 | 0,52 |
+| 2 | Poni | 11 | 274,40 | 0,4681 | 16,63 |
+
+### Uji beban (2026-12-22, commit 8f86fdf)
+
+Sesi media buatan sendiri mengganti lagu 612 kali dalam 10 menit, sambil pil
+dibuka dan ditutup berulang. Pil tersembunyi mulai sekitar menit ke-5.
+
+| Saat | RAM (MB) | Commit (MB) | Handle |
+|---|---|---|---|
+| Sebelum | 4,43 | 6,44 | 311 |
+| Tertinggi (menit 5) | 10,07 | 14,80 | 348 |
+| 30 detik setelah selesai | 8,27 | 14,91 | 353 |
+
+### Catatan
+
+- Angka Poni di run 1 tidak dipakai: Visual Studio dibuka lewat Poni, sehingga
+  ikut terhitung sebagai proses anaknya. Karena itu `measure.ps1` diberi
+  `-Exclude`.
+- Uji beban tidak diulang setelah perbaikan terakhir (8f86fdf..2f69801). Setelah
+  uji, RAM tidak kembali ke angka awal. Kebocoran lambat belum bisa disingkirkan
+  tanpa pemakaian lebih lama.
+- Belum diuji: 1 jam dengan musik, sleep/resume, dan ganti monitor utama.
