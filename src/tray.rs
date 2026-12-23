@@ -10,7 +10,8 @@ use windows::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, GetLastError, HWND, LPARAM, POINT, SetLastError, WPARAM,
 };
 use windows::Win32::System::Registry::{
-    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW,
+    HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_BINARY, RRF_RT_REG_SZ, RegDeleteKeyValueW, RegGetValueW,
+    RegSetKeyValueW,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForWindow, GetSystemMetricsForDpi};
 use windows::Win32::UI::Shell::{
@@ -42,6 +43,10 @@ const ATTEMPTS: u32 = 6;
 const ICON: &[u8] = include_bytes!("../assets/notchly.ico");
 
 const RUN_KEY: PCWSTR = w!(r"Software\Microsoft\Windows\CurrentVersion\Run");
+/// Where Windows notes which entries of `RUN_KEY` the user disabled, for example in
+/// Task Manager. The values have the same names.
+const APPROVED_KEY: PCWSTR =
+    w!(r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run");
 const RUN_VALUE: PCWSTR = w!("Notchly");
 
 /// What the menu shows.
@@ -361,14 +366,44 @@ fn autostart() -> bool {
             Some(&mut size),
         )
     };
-    read.is_ok() && value == command
+    read.is_ok() && value == command && is_approved(read_approved().as_deref())
 }
 
+/// Whether Windows may start an entry with this `StartupApproved` value: the first
+/// byte is odd if the user disabled it. Without a value it is enabled.
+fn is_approved(value: Option<&[u8]>) -> bool {
+    value
+        .and_then(|bytes| bytes.first())
+        .is_none_or(|first| first % 2 == 0)
+}
+
+/// The `StartupApproved` value of Notchly.
+fn read_approved() -> Option<Vec<u8>> {
+    // Windows writes 12 bytes.
+    let mut value = vec![0; 64];
+    let mut size = value.len() as u32;
+    // SAFETY: `size` is the size of `value`. A longer value fails.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            APPROVED_KEY,
+            RUN_VALUE,
+            RRF_RT_REG_BINARY,
+            None,
+            Some(value.as_mut_ptr().cast()),
+            Some(&mut size),
+        )
+    };
+    value.truncate(size as usize);
+    read.is_ok().then_some(value)
+}
+
+/// Either way, nothing remains of a choice made in Task Manager.
 fn set_autostart(on: bool) -> io::Result<()> {
-    // SAFETY: the pointer and the size describe `command`, which outlives the call.
-    let result = unsafe {
-        if on {
-            let command = run_command()?;
+    if on {
+        let command = run_command()?;
+        // SAFETY: the pointer and the size describe `command`, which outlives the call.
+        let result = unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
                 RUN_KEY,
@@ -377,11 +412,19 @@ fn set_autostart(on: bool) -> io::Result<()> {
                 Some(command.as_ptr().cast()),
                 size_of_val(&command[..]) as u32,
             )
-        } else {
-            RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_VALUE)
-        }
-    };
-    if !on && result == ERROR_FILE_NOT_FOUND {
+        };
+        result.ok()?;
+    } else {
+        delete_value(RUN_KEY)?;
+    }
+    delete_value(APPROVED_KEY)
+}
+
+/// Deletes the value of Notchly in `key`, if there is one.
+fn delete_value(key: PCWSTR) -> io::Result<()> {
+    // SAFETY: the names are static.
+    let result = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, key, RUN_VALUE) };
+    if result == ERROR_FILE_NOT_FOUND {
         return Ok(());
     }
     Ok(result.ok()?)
@@ -437,6 +480,19 @@ mod tests {
             // SAFETY: the icon was just created.
             unsafe { DestroyIcon(icon) }.unwrap();
         }
+    }
+
+    #[test]
+    fn startup_approval_is_in_the_first_byte() {
+        assert!(is_approved(None));
+        assert!(is_approved(Some(&[])));
+        for (first, approved) in [(2, true), (6, true), (0, true), (3, false), (7, false)] {
+            let mut value = [0; 12];
+            value[0] = first;
+            assert_eq!(is_approved(Some(&value)), approved, "{first}");
+        }
+        // The rest is the time when it was disabled.
+        assert!(is_approved(Some(&[2, 0, 0, 0, 1, 3, 5])));
     }
 
     #[test]
