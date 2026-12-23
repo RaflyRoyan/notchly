@@ -30,13 +30,14 @@ use windows::Win32::Graphics::Imaging::{
     WICBitmapInterpolationModeFant, WICConvertBitmapSource, WICDecodeMetadataCacheOnDemand,
 };
 use windows::Win32::System::Com::{CLSCTX_INPROC_SERVER, CoCreateInstance};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 use windows::core::{HRESULT, HSTRING, Interface, Result};
 
 use crate::backoff::Backoff;
 use crate::log;
-use crate::state::{Cover, Event, MediaCommand, MediaInfo};
-use crate::window::EventSink;
+use crate::state::{Cover, Event, MediaCommand, MediaInfo, Timeline};
+use crate::window::{EventSink, clock};
 
 /// Longest side of a cover in pixels.
 const COVER_SIDE: u32 = 128;
@@ -107,7 +108,7 @@ fn follow(sink: &EventSink, refresh: Sender<Msg>, messages: &Receiver<Msg>) -> R
     while let Ok(first) = messages.recv() {
         let batch = coalesce(first, messages);
         // Commands were meant for the session on screen, so they go first.
-        if let Some(followed) = &current {
+        if let Some(followed) = &mut current {
             for command in batch.commands {
                 followed.perform(command, &refresh);
             }
@@ -295,6 +296,8 @@ struct Followed {
     session: Session,
     properties_changed: Option<i64>,
     playback_changed: Option<i64>,
+    timeline_changed: Option<i64>,
+    timeline: TimelineReader,
     changes: Arc<Changes>,
     reader: SongReader,
 }
@@ -313,6 +316,11 @@ impl Followed {
                 "Mengikuti status pemutar",
                 session.PlaybackInfoChanged(&on_change(refresh, move || playback.playback())),
             ),
+            timeline_changed: log::checked(
+                "Mengikuti posisi lagu",
+                session.TimelinePropertiesChanged(&on_change(refresh, || {})),
+            ),
+            timeline: TimelineReader::default(),
             session,
             changes,
             reader: SongReader::default(),
@@ -333,25 +341,43 @@ impl Followed {
                 .as_ref()
                 .is_some_and(|c| enabled(c).unwrap_or(false))
         };
+        let playing = playback.as_ref().and_then(|p| p.PlaybackStatus().ok())
+            == Some(PlaybackStatus::Playing);
+        // Most players do not tell their speed.
+        let rate = playback.and_then(|p| p.PlaybackRate().ok()?.Value().ok());
+        let rate = match rate {
+            _ if !playing => 0.0,
+            Some(rate) if (0.1..=10.0).contains(&rate) => rate,
+            _ => 1.0,
+        };
+        let report = log::checked("Membaca posisi lagu", Report::read(&self.session));
+        let timeline = report.and_then(|report| self.timeline.update(report, rate, clock()));
         let song = self.reader.song.as_ref();
         MediaInfo {
             title: song.map(|s| s.name.title.clone()).unwrap_or_default(),
             artist: song.map(|s| s.name.artist.clone()).unwrap_or_default(),
             cover: song.and_then(|s| s.cover.clone()),
-            playing: playback.and_then(|p| p.PlaybackStatus().ok())
-                == Some(PlaybackStatus::Playing),
+            playing,
             can_prev: can(Controls::IsPreviousEnabled),
             can_toggle: can(Controls::IsPlayPauseToggleEnabled),
             can_next: can(Controls::IsNextEnabled),
+            timeline: timeline.map(|timeline| Timeline {
+                can_seek: can(Controls::IsPlaybackPositionEnabled),
+                ..timeline
+            }),
         }
     }
 
     /// Does not wait for the player: its reaction arrives as a change.
-    fn perform(&self, command: MediaCommand, refresh: &Sender<Msg>) {
+    fn perform(&mut self, command: MediaCommand, refresh: &Sender<Msg>) {
         let request = match command {
             MediaCommand::Prev => self.session.TrySkipPreviousAsync(),
             MediaCommand::Toggle => self.session.TryTogglePlayPauseAsync(),
             MediaCommand::Next => self.session.TrySkipNextAsync(),
+            MediaCommand::Seek(to) => match self.timeline.seek(to, clock()) {
+                Some(position) => self.session.TryChangePlaybackPositionAsync(position),
+                None => return,
+            },
         };
         let worker = refresh.clone();
         let answered = move |answer| finish_command(answer, &worker);
@@ -383,6 +409,101 @@ impl Drop for Followed {
         if let Some(token) = self.playback_changed {
             let _ = self.session.RemovePlaybackInfoChanged(token);
         }
+        if let Some(token) = self.timeline_changed {
+            let _ = self.session.RemoveTimelinePropertiesChanged(token);
+        }
+    }
+}
+
+/// What a player last told about its position, in units of 100 ns.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Report {
+    start: i64,
+    end: i64,
+    position: i64,
+    /// When, counted like a `FILETIME`.
+    updated: i64,
+}
+
+impl Report {
+    fn read(session: &Session) -> Result<Report> {
+        let timeline = session.GetTimelineProperties()?;
+        Ok(Report {
+            start: timeline.StartTime()?.duration,
+            end: timeline.EndTime()?.duration,
+            position: timeline.Position()?.duration,
+            updated: timeline.LastUpdatedTime()?.universal_time,
+        })
+    }
+
+    /// How long ago it was. Zero if the player gives no plausible time.
+    fn age(&self) -> Duration {
+        // SAFETY: no arguments.
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        let now = i64::from(now.dwHighDateTime) << 32 | i64::from(now.dwLowDateTime);
+        let age = ticks(now.saturating_sub(self.updated));
+        if age < MAX_LENGTH {
+            age
+        } else {
+            Duration::ZERO
+        }
+    }
+}
+
+/// Longer ones are live streams.
+const MAX_LENGTH: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Zero for negative values.
+fn ticks(count: i64) -> Duration {
+    Duration::from_nanos(u64::try_from(count).unwrap_or(0).saturating_mul(100))
+}
+
+/// Follows the position. Players only report it now and then, and many do not after a
+/// pause, so the time of the pause must not count.
+#[derive(Default)]
+struct TimelineReader {
+    last: Option<(Report, Timeline)>,
+}
+
+impl TimelineReader {
+    /// `rate` is 0 while paused. `None` if there is no length.
+    fn update(&mut self, report: Report, rate: f64, now: Duration) -> Option<Timeline> {
+        let length = ticks(report.end.saturating_sub(report.start));
+        if length.is_zero() || length > MAX_LENGTH {
+            self.last = None;
+            return None;
+        }
+        let timeline = match self.last {
+            Some((old, timeline)) if old == report => {
+                if timeline.rate == rate {
+                    timeline
+                } else {
+                    Timeline {
+                        position: timeline.position(now),
+                        at: now,
+                        rate,
+                        ..timeline
+                    }
+                }
+            }
+            _ => Timeline {
+                length,
+                position: ticks(report.position.saturating_sub(report.start)).min(length),
+                at: now.saturating_sub(report.age()),
+                rate,
+                can_seek: false,
+            },
+        };
+        self.last = Some((report, timeline));
+        Some(timeline)
+    }
+
+    /// Goes to a part of the length. Returns the position for the player.
+    fn seek(&mut self, to: f32, now: Duration) -> Option<i64> {
+        let (report, timeline) = self.last.as_mut()?;
+        timeline.position = timeline.length.mul_f32(to);
+        timeline.at = now;
+        Some(report.start + (timeline.position.as_nanos() / 100) as i64)
     }
 }
 
@@ -807,6 +928,59 @@ mod tests {
         let memory = InMemoryRandomAccessStream::new().unwrap();
         memory.SetSize(MAX_THUMBNAIL + 1).unwrap();
         assert_eq!(ready(read_all(&memory.cast().unwrap())).unwrap(), []);
+    }
+
+    #[test]
+    fn position_does_not_count_pauses() {
+        let s = Duration::from_secs;
+        const SECOND: i64 = 10_000_000;
+        // Without a plausible time, a report counts from when it is read.
+        let report = |position: i64| Report {
+            start: 5 * SECOND,
+            end: 205 * SECOND,
+            position: position * SECOND,
+            updated: 0,
+        };
+        let mut reader = TimelineReader::default();
+        let mut at = |report, rate, now| {
+            let timeline = reader.update(report, rate, s(now)).unwrap();
+            assert_eq!(timeline.length, s(200));
+            timeline.position(s(now)).as_secs()
+        };
+        assert_eq!(at(report(15), 1.0, 100), 10);
+        assert_eq!(at(report(15), 1.0, 120), 30);
+        assert_eq!(at(report(15), 0.0, 130), 40);
+        assert_eq!(at(report(15), 0.0, 500), 40);
+        assert_eq!(at(report(15), 1.0, 600), 40);
+        assert_eq!(at(report(15), 2.0, 610), 50);
+        assert_eq!(at(report(15), 2.0, 620), 70);
+        assert_eq!(at(report(105), 1.0, 630), 100);
+        assert_eq!(reader.seek(0.25, s(640)), Some(55 * SECOND));
+        let timeline = reader.update(report(105), 1.0, s(641)).unwrap();
+        assert_eq!(timeline.position(s(641)), s(51));
+
+        let live = Report {
+            end: 0,
+            ..report(9)
+        };
+        assert_eq!(reader.update(live, 1.0, s(650)), None);
+        assert_eq!(reader.seek(0.5, s(650)), None);
+    }
+
+    #[test]
+    fn report_has_an_age() {
+        // SAFETY: no arguments.
+        let now = unsafe { GetSystemTimeAsFileTime() };
+        let now = i64::from(now.dwHighDateTime) << 32 | i64::from(now.dwLowDateTime);
+        let report = |updated| Report {
+            start: 0,
+            end: 1,
+            position: 0,
+            updated,
+        };
+        assert_eq!(report(now - 50_000_000).age().as_secs(), 5);
+        assert_eq!(report(now + 50_000_000).age(), Duration::ZERO);
+        assert_eq!(report(0).age(), Duration::ZERO);
     }
 
     #[test]

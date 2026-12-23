@@ -9,7 +9,7 @@ use crate::hijri;
 use crate::prayer::{self, City, Moment, Prayer};
 use crate::stats::Stats;
 use crate::timer::{Phase, Status, Timer};
-use crate::ui::{Hit, format_clock};
+use crate::ui::{Hit, format_clock, format_length};
 
 /// Album art.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,6 +29,26 @@ pub struct MediaInfo {
     pub can_prev: bool,
     pub can_toggle: bool,
     pub can_next: bool,
+    pub timeline: Option<Timeline>,
+}
+
+/// Where a song was at one time, to work out where it is now.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timeline {
+    pub length: Duration,
+    pub position: Duration,
+    /// When it was at `position`, as the time since boot.
+    pub at: Duration,
+    /// Speed, 0 while paused.
+    pub rate: f64,
+    pub can_seek: bool,
+}
+
+impl Timeline {
+    pub fn position(&self, now: Duration) -> Duration {
+        let passed = now.saturating_sub(self.at).mul_f64(self.rate);
+        self.position.saturating_add(passed).min(self.length)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -42,6 +62,8 @@ pub enum MediaCommand {
     Prev,
     Toggle,
     Next,
+    /// To a part of the length, from 0 to 1.
+    Seek(f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +71,11 @@ pub enum Event {
     Media(Option<MediaInfo>),
     Volume(Option<VolumeInfo>),
     DefaultDeviceChanged,
+    /// Whether the microphone is muted; `None` without one.
+    Mic(Option<bool>),
+    /// The state of the microphone has to be read again.
+    MicChanged,
+    MicDeviceChanged,
     Click(Hit),
     /// The mouse wheel was turned up by this many notches.
     Scroll(f32),
@@ -76,6 +103,9 @@ pub enum Effect {
     SetVolume(f32),
     SetMute(bool),
     RebindVolume,
+    SetMicMute(bool),
+    RefreshMic,
+    RebindMic,
     TimerFinished,
     /// A prayer begins, now or soon.
     PrayerReminder {
@@ -101,7 +131,11 @@ pub struct Scene {
     pub can_prev: bool,
     pub can_toggle: bool,
     pub can_next: bool,
+    /// `None` if the player does not tell.
+    pub song: Option<SongProgress>,
     pub volume: Option<VolumeInfo>,
+    /// `None` without a microphone.
+    pub mic_muted: Option<bool>,
     pub timer_label: String,
     pub timer_running: bool,
     /// Running or paused.
@@ -117,6 +151,14 @@ pub struct Scene {
     pub stats: Option<String>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+pub struct SongProgress {
+    /// From 0 to 1.
+    pub played: f32,
+    pub time: String,
+    pub length: String,
+}
+
 /// A prayer to remind of.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Due {
@@ -130,6 +172,7 @@ pub struct App {
     time: Option<Moment>,
     media: Option<MediaInfo>,
     volume: Option<VolumeInfo>,
+    mic_muted: Option<bool>,
     timer: Timer,
     /// Part of a notch that `ScrollTimer` has not used yet.
     timer_scroll: f32,
@@ -147,6 +190,7 @@ impl App {
             time: None,
             media: None,
             volume: None,
+            mic_muted: None,
             timer: Timer::new(config.timer_minutes),
             timer_scroll: 0.0,
             stats: None,
@@ -161,6 +205,9 @@ impl App {
         match event {
             Event::Media(media) => return redraw_if(replace(&mut self.media, media)),
             Event::Volume(volume) => return redraw_if(replace(&mut self.volume, volume)),
+            Event::Mic(muted) => return redraw_if(replace(&mut self.mic_muted, muted)),
+            Event::MicChanged => return vec![Effect::RefreshMic],
+            Event::MicDeviceChanged => return vec![Effect::RebindMic],
             Event::Stats(stats) => return redraw_if(replace(&mut self.stats, Some(stats))),
             Event::Configure(mut config) => {
                 config.timer_minutes = self.config.timer_minutes;
@@ -227,6 +274,20 @@ impl App {
         Some(prayer::minutes_to_change(self.city()?, self.time?, lead))
     }
 
+    /// Position of the song, if known.
+    pub fn song_position(&self, now: Duration) -> Option<Duration> {
+        Some(self.media.as_ref()?.timeline?.position(now))
+    }
+
+    /// Time until the shown position of the song changes, while it plays.
+    pub fn song_wait(&self, now: Duration) -> Option<Duration> {
+        let timeline = self.media.as_ref()?.timeline?;
+        let position = timeline.position(now);
+        let part = Duration::from_nanos(position.subsec_nanos().into());
+        let left = Duration::from_secs(1) - part;
+        (timeline.rate > 0.0 && position < timeline.length).then(|| left.div_f64(timeline.rate))
+    }
+
     /// Time left while the timer runs.
     pub fn timer_left(&self, now: Duration) -> Option<Duration> {
         (self.timer.status() == Status::Running).then(|| self.timer.remaining(now))
@@ -280,7 +341,16 @@ impl App {
             can_prev: media.is_some_and(|m| m.can_prev),
             can_toggle: media.is_some_and(|m| m.can_toggle),
             can_next: media.is_some_and(|m| m.can_next),
+            song: media.and_then(|m| m.timeline).map(|timeline| {
+                let position = timeline.position(now);
+                SongProgress {
+                    played: position.div_duration_f32(timeline.length),
+                    time: format_length(position),
+                    length: format_length(timeline.length),
+                }
+            }),
             volume: self.volume.clone(),
+            mic_muted: self.mic_muted,
             timer_label: format!("{name} {:02}:{:02}", left / 60, left % 60),
             timer_running: status == Status::Running,
             timer_active: status != Status::Idle,
@@ -326,6 +396,24 @@ impl App {
             Hit::Prev => self.command(MediaCommand::Prev, |m| m.can_prev),
             Hit::PlayPause => self.command(MediaCommand::Toggle, |m| m.can_toggle),
             Hit::Next => self.command(MediaCommand::Next, |m| m.can_next),
+            Hit::Seek(to) => {
+                let timeline = self.media.as_mut().and_then(|m| m.timeline.as_mut());
+                match timeline {
+                    Some(timeline) if timeline.can_seek => {
+                        timeline.position = timeline.length.mul_f32(to);
+                        timeline.at = now;
+                        vec![Effect::Media(MediaCommand::Seek(to)), Effect::Redraw]
+                    }
+                    _ => vec![],
+                }
+            }
+            Hit::Mic => match &mut self.mic_muted {
+                Some(muted) => {
+                    *muted = !*muted;
+                    vec![Effect::SetMicMute(*muted), Effect::Redraw]
+                }
+                None => vec![],
+            },
             Hit::Mute => match &mut self.volume {
                 Some(volume) => {
                     volume.muted = !volume.muted;
@@ -437,6 +525,7 @@ mod tests {
             can_prev: true,
             can_toggle: true,
             can_next: true,
+            timeline: None,
         }
     }
 
@@ -746,6 +835,61 @@ mod tests {
         assert_eq!(app.config(), &surabaya());
         assert_eq!(app.apply(at(20_810, 14, 59), m(0)), vec![Effect::Redraw]);
         assert!(scene(&app).prayer_due);
+    }
+
+    #[test]
+    fn song_progress() {
+        let s = Duration::from_secs;
+        let mut app = app();
+        assert_eq!((scene(&app).song, app.song_wait(s(0))), (None, None));
+        let play = |rate, can_seek| {
+            let timeline = Timeline {
+                length: s(200),
+                position: s(50),
+                at: s(10),
+                rate,
+                can_seek,
+            };
+            Event::Media(Some(MediaInfo {
+                timeline: Some(timeline),
+                ..song()
+            }))
+        };
+        app.apply(play(1.0, true), s(10));
+        let later = Duration::from_millis(60_250);
+        let song = app.scene(later).song.unwrap();
+        assert_eq!((song.time.as_str(), song.length.as_str()), ("1:40", "3:20"));
+        assert!((song.played - 0.50125).abs() < 1e-5);
+        assert_eq!(app.song_wait(later), Some(Duration::from_millis(750)));
+        // It stops at the end.
+        assert_eq!(app.song_position(s(999)), Some(s(200)));
+        assert_eq!(app.song_wait(s(999)), None);
+
+        let seek = vec![Effect::Media(MediaCommand::Seek(0.25)), Effect::Redraw];
+        assert_eq!(app.apply(Event::Click(Hit::Seek(0.25)), s(100)), seek);
+        assert_eq!(app.song_position(s(101)), Some(s(51)));
+
+        app.apply(play(0.0, false), s(10));
+        assert_eq!(app.song_position(s(99)), Some(s(50)));
+        assert_eq!(app.song_wait(s(99)), None);
+        assert_eq!(app.apply(Event::Click(Hit::Seek(0.5)), s(99)), vec![]);
+    }
+
+    #[test]
+    fn microphone() {
+        let mut app = app();
+        assert_eq!(app.apply(Event::Click(Hit::Mic), m(0)), vec![]);
+        assert_eq!(app.apply(Event::MicChanged, m(0)), vec![Effect::RefreshMic]);
+        let rebind = app.apply(Event::MicDeviceChanged, m(0));
+        assert_eq!(rebind, vec![Effect::RebindMic]);
+        app.apply(Event::Mic(Some(false)), m(0));
+        for muted in [true, false] {
+            let effects = vec![Effect::SetMicMute(muted), Effect::Redraw];
+            assert_eq!(app.apply(Event::Click(Hit::Mic), m(0)), effects);
+            assert_eq!(scene(&app).mic_muted, Some(muted));
+            // What Windows reports back changes nothing.
+            assert_eq!(app.apply(Event::Mic(Some(muted)), m(0)), vec![]);
+        }
     }
 
     #[test]

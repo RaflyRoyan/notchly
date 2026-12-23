@@ -33,9 +33,10 @@ pub fn from_notification(context: GUID, level: f32, muted: bool) -> Option<Volum
     (context != NOTCHLY_CONTEXT).then_some(VolumeInfo { level, muted })
 }
 
-/// Whether a change of default device concerns the device that Notchly controls.
-fn is_default_output(flow: EDataFlow, role: ERole) -> bool {
-    flow == eRender && role == eMultimedia
+/// The event for a change of default device, if it concerns the device that Notchly
+/// controls.
+fn device_event(flow: EDataFlow, role: ERole) -> Option<Event> {
+    (flow == eRender && role == eMultimedia).then_some(Event::DefaultDeviceChanged)
 }
 
 /// Follows and sets the volume of the default output device. Belongs to the
@@ -46,9 +47,7 @@ pub struct Volume {
     devices: Option<Devices>,
     /// Empty without a working device.
     endpoint: Option<Endpoint>,
-    backoff: Backoff,
-    /// Whether a thread is waiting to try again.
-    retrying: Arc<AtomicBool>,
+    retry: Retry,
 }
 
 impl Volume {
@@ -62,8 +61,7 @@ impl Volume {
             sink,
             devices: None,
             endpoint: None,
-            backoff: Backoff::default(),
-            retrying: Arc::default(),
+            retry: Retry::default(),
         };
         volume.rebind();
         Ok(volume)
@@ -77,7 +75,7 @@ impl Volume {
         match self.open_default() {
             Ok(endpoint) => {
                 self.endpoint = Some(endpoint);
-                self.backoff.reset();
+                self.retry.reset();
                 log::solved("Membuka perangkat audio");
             }
             Err(error) => {
@@ -86,9 +84,9 @@ impl Volume {
                 // Windows reports when there is a device again, but not when a
                 // failing one recovers. Without `devices` it reports nothing.
                 if self.devices.is_some() && error.code() == ERROR_NOT_FOUND.to_hresult() {
-                    self.backoff.reset();
+                    self.retry.reset();
                 } else {
-                    self.retry_later();
+                    self.retry.later(&self.sink, Event::DefaultDeviceChanged);
                 }
             }
         }
@@ -97,16 +95,10 @@ impl Volume {
     fn open_default(&mut self) -> Result<Endpoint> {
         let devices = match self.devices.take() {
             Some(devices) => devices,
-            None => Devices::open(&self.sink)?,
+            None => Devices::open(&self.sink, device_event)?,
         };
         let devices = self.devices.insert(devices);
-        // SAFETY: plain call.
-        let device = unsafe {
-            devices
-                .enumerator
-                .GetDefaultAudioEndpoint(eRender, eMultimedia)
-        }?;
-        Endpoint::open(&device, &self.sink)
+        Endpoint::open(&devices.default(eRender, eMultimedia)?, &self.sink)
     }
 
     /// Sets the level from 0 to 1. Muting stays as it is, and so does the balance
@@ -136,42 +128,66 @@ impl Volume {
             }
         }
     }
+}
 
-    /// Asks for a rebind after a pause, unless that is already planned.
-    fn retry_later(&mut self) {
-        if self.retrying.swap(true, Ordering::Relaxed) {
+/// Sends an event later, to try something again.
+#[derive(Default)]
+pub(crate) struct Retry {
+    backoff: Backoff,
+    /// Whether a thread is waiting to send it.
+    waiting: Arc<AtomicBool>,
+}
+
+impl Retry {
+    pub fn reset(&mut self) {
+        self.backoff.reset();
+    }
+
+    /// Sends `event` after a pause, unless that is already planned.
+    pub fn later(&mut self, sink: &EventSink, event: Event) {
+        if self.waiting.swap(true, Ordering::Relaxed) {
             return;
         }
         let pause = self.backoff.pause();
-        let (sink, retrying) = (self.sink.clone(), self.retrying.clone());
+        let (sink, waiting) = (sink.clone(), self.waiting.clone());
         let thread = std::thread::Builder::new().spawn(move || {
             std::thread::sleep(pause);
-            retrying.store(false, Ordering::Relaxed);
-            sink.send(Event::DefaultDeviceChanged);
+            waiting.store(false, Ordering::Relaxed);
+            sink.send(event);
         });
         if let Err(error) = thread {
             log::failed("Mencoba lagi perangkat audio", error);
-            self.retrying.store(false, Ordering::Relaxed);
+            self.waiting.store(false, Ordering::Relaxed);
         }
     }
 }
 
 /// Finds devices, and reports changes of the default device until this is dropped.
-struct Devices {
+pub(crate) struct Devices {
     enumerator: IMMDeviceEnumerator,
     client: IMMNotificationClient,
 }
 
 impl Devices {
-    fn open(sink: &EventSink) -> Result<Devices> {
+    /// `event` tells what to send when the default device of a kind changes.
+    pub fn open(sink: &EventSink, event: fn(EDataFlow, ERole) -> Option<Event>) -> Result<Devices> {
         // SAFETY: COM is initialized. `drop` unregisters the client.
         unsafe {
             let enumerator: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_INPROC_SERVER)?;
-            let client = DeviceClient { sink: sink.clone() }.into();
+            let client = DeviceClient {
+                sink: sink.clone(),
+                event,
+            }
+            .into();
             enumerator.RegisterEndpointNotificationCallback(&client)?;
             Ok(Devices { enumerator, client })
         }
+    }
+
+    pub fn default(&self, flow: EDataFlow, role: ERole) -> Result<IMMDevice> {
+        // SAFETY: plain call.
+        unsafe { self.enumerator.GetDefaultAudioEndpoint(flow, role) }
     }
 }
 
@@ -300,13 +316,14 @@ impl IAudioEndpointVolumeCallback_Impl for VolumeCallback_Impl {
 #[implement(IMMNotificationClient)]
 struct DeviceClient {
     sink: EventSink,
+    event: fn(EDataFlow, ERole) -> Option<Event>,
 }
 
 impl IMMNotificationClient_Impl for DeviceClient_Impl {
     /// `device` is null when the last device went away.
     fn OnDefaultDeviceChanged(&self, flow: EDataFlow, role: ERole, _device: &PCWSTR) -> Result<()> {
-        if is_default_output(flow, role) {
-            self.sink.send(Event::DefaultDeviceChanged);
+        if let Some(event) = (self.event)(flow, role) {
+            self.sink.send(event);
         }
         Ok(())
     }
@@ -348,10 +365,11 @@ mod tests {
 
     #[test]
     fn follows_only_the_default_multimedia_output() {
-        assert!(is_default_output(eRender, eMultimedia));
-        assert!(!is_default_output(eRender, eConsole));
-        assert!(!is_default_output(eRender, eCommunications));
-        assert!(!is_default_output(eCapture, eMultimedia));
+        let changed = Some(Event::DefaultDeviceChanged);
+        assert_eq!(device_event(eRender, eMultimedia), changed);
+        assert_eq!(device_event(eRender, eConsole), None);
+        assert_eq!(device_event(eRender, eCommunications), None);
+        assert_eq!(device_event(eCapture, eMultimedia), None);
     }
 
     #[test]

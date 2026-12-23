@@ -34,8 +34,12 @@ setelah mouse keluar. Notchly hanya dikendalikan dengan mouse.
   berikutnya untuk sesi media yang sedang aktif menurut Windows. Tombol yang
   tidak didukung pemutar tampil redup. Tanpa sesi media tertulis
   "Tidak ada musik".
+- **Posisi lagu:** garis di bawah tombol musik. Klik garisnya untuk loncat, kalau
+  pemutarnya mendukung.
 - **Volume:** klik atau tarik slider untuk mengatur perangkat output default.
   Klik ikon speaker untuk mute. Menaikkan slider saat mute menyalakan suara lagi.
+- **Mikrofon:** klik ikon mikrofon untuk membisukannya di Windows. Selama bisu, pil
+  kecil menampilkan ikon mikrofon dicoret.
 - **Scroll:** putar roda mouse di atas pil untuk mengubah volume, 2% per langkah.
   Di atas tulisan timer, scroll mengubah durasi timer.
 - **Timer:** klik tulisan timer untuk memilih Pomodoro (25/5 menit) atau 5, 10,
@@ -114,6 +118,11 @@ Rincian dan cara ukur ada di [docs/measurements.md](docs/measurements.md).
 
 ## Batasan yang diketahui
 
+- Mikrofon yang dibisukan adalah default Windows, baik yang biasa maupun yang untuk
+  panggilan. Aplikasi yang memakai mikrofon lain tidak terpengaruh. Mikrofon tetap
+  bisu setelah Notchly ditutup.
+- Posisi lagu berasal dari pemutar. Pemutar yang tidak melaporkannya, dan siaran
+  langsung, hanya menampilkan garis kosong.
 - CPU dan RAM dibaca tiap 2 detik, hanya selama pil terlihat. Angka CPU adalah
   waktu sibuk semua core, jadi bisa berbeda dari Task Manager.
 - Jadwal shalat dihitung tanpa internet untuk pusat kota, memakai sudut Kemenag.

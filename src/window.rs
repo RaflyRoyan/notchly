@@ -201,6 +201,7 @@ impl Window {
                 sampler: Sampler::default(),
                 sample_at: Duration::ZERO,
                 retry: None,
+                song_second: None,
                 drawn: 0.0,
                 dirty: true,
                 pointer: None,
@@ -261,7 +262,7 @@ impl Window {
 }
 
 /// Time since boot, including sleep. The only source of `now`.
-fn clock() -> Duration {
+pub(crate) fn clock() -> Duration {
     // SAFETY: no arguments. The unit is 100 ns.
     let ticks = unsafe { QueryInterruptTime() };
     Duration::from_micros(ticks / 10)
@@ -423,6 +424,8 @@ struct Ui {
     sample_at: Duration,
     /// When to redraw after the renderer failed.
     retry: Option<Duration>,
+    /// Position of the song in the last frame.
+    song_second: Option<u64>,
     /// Progress of the last frame.
     drawn: f32,
     /// The content changed since the last frame.
@@ -481,6 +484,10 @@ impl Ui {
                     // SAFETY: the window belongs to this thread.
                     unsafe { SetCapture(self.hwnd) };
                     self.drag(now);
+                } else if let Some(hit @ Hit::Seek(_)) = self.pressed {
+                    // At once: until the release the mouse can move on the bar.
+                    self.pressed = None;
+                    self.apply(Event::Click(hit), now);
                 }
             }
             Input::MouseUp(x, y) => {
@@ -596,7 +603,10 @@ impl Ui {
             | Effect::RefreshMedia
             | Effect::SetVolume(_)
             | Effect::SetMute(_)
-            | Effect::RebindVolume => (self.outside)(effect),
+            | Effect::RebindVolume
+            | Effect::SetMicMute(_)
+            | Effect::RefreshMic
+            | Effect::RebindMic => (self.outside)(effect),
         }
     }
 
@@ -638,6 +648,12 @@ impl Ui {
             // SAFETY: the window belongs to this thread.
             let _ = unsafe { ShowWindow(self.hwnd, SW_SHOWNOACTIVATE) };
         }
+        // The position of the song only shows while the pill is open.
+        let open = size == ui::EXPANDED;
+        let song_second = self.app.song_position(now).map(|at| at.as_secs());
+        if open && song_second != self.song_second {
+            self.dirty = true;
+        }
         // Each frame asks for the next one. `Present` waits for the display, and
         // `WM_PAINT` lets input go first.
         if self.dirty || wake == Wake::Frame || progress != self.drawn {
@@ -662,7 +678,8 @@ impl Ui {
         let sample = self
             .shows_stats()
             .then(|| self.sample_at.saturating_sub(now));
-        for delay in [recheck, retry, sample].into_iter().flatten() {
+        let song = self.app.song_wait(now).filter(|_| open);
+        for delay in [recheck, retry, sample, song].into_iter().flatten() {
             next = next.min(delay);
         }
         self.wake_in(Some(next));
@@ -711,6 +728,7 @@ impl Ui {
             self.renderer = None;
         }
         self.retry = self.renderer.is_none().then_some(now + RENDERER_RETRY);
+        self.song_second = self.app.song_position(now).map(|at| at.as_secs());
         self.drawn = progress;
         self.dirty = false;
     }

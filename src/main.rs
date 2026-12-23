@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 
+use notchly::mic::Mic;
 use notchly::state::Effect;
 use notchly::volume::Volume;
 use notchly::window::Window;
@@ -24,12 +25,18 @@ fn main() {
     let mut volume = Volume::new(window.event_sink())
         .map_err(|error| log::failed("Memulai volume", error))
         .ok();
-    let result = window.run(move |effect| match (effect, &mut volume) {
-        (Effect::Media(command), _) => media.send(command),
-        (Effect::RefreshMedia, _) => media.refresh(),
-        (Effect::SetVolume(level), Some(volume)) => volume.set_level(level),
-        (Effect::SetMute(muted), Some(volume)) => volume.set_mute(muted),
-        (Effect::RebindVolume, Some(volume)) => volume.rebind(),
+    let mut mic = Mic::new(window.event_sink())
+        .map_err(|error| log::failed("Memulai mikrofon", error))
+        .ok();
+    let result = window.run(move |effect| match (effect, &mut volume, &mut mic) {
+        (Effect::Media(command), ..) => media.send(command),
+        (Effect::RefreshMedia, ..) => media.refresh(),
+        (Effect::SetVolume(level), Some(volume), _) => volume.set_level(level),
+        (Effect::SetMute(muted), Some(volume), _) => volume.set_mute(muted),
+        (Effect::RebindVolume, Some(volume), _) => volume.rebind(),
+        (Effect::SetMicMute(muted), _, Some(mic)) => mic.set_mute(muted),
+        (Effect::RefreshMic, _, Some(mic)) => mic.refresh(),
+        (Effect::RebindMic, _, Some(mic)) => mic.rebind(),
         _ => {}
     });
     if let Err(error) = result {

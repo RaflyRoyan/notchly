@@ -78,6 +78,8 @@ mod icon {
     pub const NEXT: &str = "\u{E893}";
     pub const VOLUME: &str = "\u{E767}";
     pub const MUTE: &str = "\u{E74F}";
+    pub const MIC: &str = "\u{E720}";
+    pub const MIC_OFF: &str = "\u{EC54}";
     pub const MUSIC: &str = "\u{E8D6}";
     pub const RESET: &str = "\u{E72C}";
 }
@@ -325,6 +327,25 @@ impl Renderer {
         if let Some(stats) = &scene.stats {
             self.text(stats, &self.fonts.body, CENTER, &area, paint(MUTED));
         }
+        // Left of what is at the right end.
+        if scene.mic_muted == Some(true) {
+            let taken = match (scene.timer_active, scene.playing) {
+                (true, _) => 52.0,
+                (_, true) => 20.0,
+                _ => 0.0,
+            };
+            let area = D2D_RECT_F {
+                right: area.right - taken,
+                ..area
+            };
+            self.text(
+                icon::MIC_OFF,
+                &self.fonts.icon,
+                TRAILING,
+                &area,
+                paint(ACCENT),
+            );
+        }
         if scene.timer_active {
             let left = scene.timer_label.rsplit(' ').next().unwrap_or_default();
             let color = if scene.timer_running { ACCENT } else { MUTED };
@@ -391,6 +412,34 @@ impl Renderer {
         button(icon::PREV, ui::PREV, scene.can_prev);
         button(play_or_pause(scene.playing), ui::PLAY, scene.can_toggle);
         button(icon::NEXT, ui::NEXT, scene.can_next);
+
+        let bar = at(ui::SONG_BAR);
+        let middle = (bar.top + bar.bottom) / 2.0;
+        let track = D2D_RECT_F {
+            left: bar.left + ui::SLIDER_INSET,
+            top: middle - 1.5,
+            right: bar.right - ui::SLIDER_INSET,
+            bottom: middle + 1.5,
+        };
+        self.fill(&track, 1.5, paint(SURFACE));
+        if let Some(song) = &scene.song {
+            let played = D2D_RECT_F {
+                right: track.left + (track.right - track.left) * song.played,
+                ..track
+            };
+            self.fill(&played, 1.5, paint(WHITE));
+            let (time, length) = (at(ui::SONG_TIME), at(ui::SONG_LENGTH));
+            self.text(&song.time, &fonts.body, LEADING, &time, paint(MUTED));
+            self.text(&song.length, &fonts.body, TRAILING, &length, paint(MUTED));
+        }
+
+        match scene.mic_muted {
+            Some(true) => {
+                let area = at(ui::MIC);
+                self.text(icon::MIC_OFF, &fonts.icon, CENTER, &area, paint(ACCENT));
+            }
+            state => button(icon::MIC, ui::MIC, state.is_some()),
+        }
 
         let volume = scene.volume.as_ref();
         let silent = volume.is_some_and(|v| v.muted);

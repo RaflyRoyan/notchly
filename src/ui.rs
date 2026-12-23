@@ -24,7 +24,7 @@ impl Rect {
 pub const COLLAPSED: (f32, f32) = (200.0, 32.0);
 /// Closed, with the CPU and memory use.
 const COLLAPSED_STATS: (f32, f32) = (300.0, 32.0);
-pub const EXPANDED: (f32, f32) = (420.0, 150.0);
+pub const EXPANDED: (f32, f32) = (420.0, 172.0);
 
 pub const COVER: Rect = Rect::new(12.0, 12.0, 64.0, 64.0);
 pub const TITLE: Rect = Rect::new(88.0, 12.0, 240.0, 20.0);
@@ -35,15 +35,20 @@ pub const PLAY: Rect = Rect::new(190.0, 56.0, 28.0, 28.0);
 pub const NEXT: Rect = Rect::new(230.0, 56.0, 28.0, 28.0);
 /// Next to the buttons.
 pub const PRAYER: Rect = Rect::new(264.0, 60.0, 144.0, 20.0);
+/// Position of the song, the bar for it, and its length.
+pub const SONG_TIME: Rect = Rect::new(12.0, 105.0, 48.0, 20.0);
+pub const SONG_BAR: Rect = Rect::new(62.0, 105.0, 296.0, 20.0);
+pub const SONG_LENGTH: Rect = Rect::new(360.0, 105.0, 48.0, 20.0);
 /// Below the buttons.
 pub const HIJRI: Rect = Rect::new(208.0, 85.0, 200.0, 18.0);
-pub const MUTE: Rect = Rect::new(12.0, 108.0, 28.0, 28.0);
-pub const SLIDER: Rect = Rect::new(48.0, 108.0, 132.0, 28.0);
-pub const TIMER_LABEL: Rect = Rect::new(208.0, 108.0, 120.0, 28.0);
-pub const TIMER_TOGGLE: Rect = Rect::new(336.0, 108.0, 28.0, 28.0);
-pub const TIMER_RESET: Rect = Rect::new(372.0, 108.0, 28.0, 28.0);
+pub const MUTE: Rect = Rect::new(12.0, 130.0, 28.0, 28.0);
+pub const SLIDER: Rect = Rect::new(48.0, 130.0, 132.0, 28.0);
+pub const MIC: Rect = Rect::new(184.0, 130.0, 28.0, 28.0);
+pub const TIMER_LABEL: Rect = Rect::new(216.0, 130.0, 112.0, 28.0);
+pub const TIMER_TOGGLE: Rect = Rect::new(336.0, 130.0, 28.0, 28.0);
+pub const TIMER_RESET: Rect = Rect::new(372.0, 130.0, 28.0, 28.0);
 
-/// Distance from each end of `SLIDER` to the end of its track.
+/// Distance from each end of `SLIDER` and `SONG_BAR` to the end of its track.
 pub const SLIDER_INSET: f32 = 6.0;
 
 /// Size of the closed pill.
@@ -72,6 +77,9 @@ pub enum Hit {
     Prev,
     PlayPause,
     Next,
+    /// Where in the song, from 0 to 1.
+    Seek(f32),
+    Mic,
     Mute,
     Volume(f32),
     TimerPreset,
@@ -85,6 +93,8 @@ pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
         (PREV, Hit::Prev),
         (PLAY, Hit::PlayPause),
         (NEXT, Hit::Next),
+        (SONG_BAR, Hit::Seek(track_value(SONG_BAR, x))),
+        (MIC, Hit::Mic),
         (MUTE, Hit::Mute),
         (SLIDER, Hit::Volume(slider_value(x))),
         (TIMER_LABEL, Hit::TimerPreset),
@@ -98,8 +108,23 @@ pub fn hit_test(x: f32, y: f32) -> Option<Hit> {
 /// Volume for a pointer at `x`, also when it is dragged past the slider ends.
 /// The inset lets a click inside the slider reach exactly 0 and 1.
 pub fn slider_value(x: f32) -> f32 {
-    let track = SLIDER.w - 2.0 * SLIDER_INSET;
-    ((x - SLIDER.x - SLIDER_INSET) / track).clamp(0.0, 1.0)
+    track_value(SLIDER, x)
+}
+
+fn track_value(area: Rect, x: f32) -> f32 {
+    let track = area.w - 2.0 * SLIDER_INSET;
+    ((x - area.x - SLIDER_INSET) / track).clamp(0.0, 1.0)
+}
+
+/// Such as 3:05 or 1:02:03.
+pub fn format_length(length: Duration) -> String {
+    let seconds = length.as_secs();
+    let (hours, minutes, seconds) = (seconds / 3600, seconds / 60 % 60, seconds % 60);
+    if hours > 0 {
+        format!("{hours}:{minutes:02}:{seconds:02}")
+    } else {
+        format!("{minutes}:{seconds:02}")
+    }
 }
 
 pub fn format_clock(hour: u32, minute: u32, h24: bool) -> String {
@@ -273,7 +298,8 @@ mod tests {
     #[test]
     fn hits_controls() {
         assert_eq!(hit_test(200.0, 70.0), Some(Hit::PlayPause));
-        assert_eq!(hit_test(114.0, 120.0), Some(Hit::Volume(0.5)));
+        assert_eq!(hit_test(114.0, 142.0), Some(Hit::Volume(0.5)));
+        assert_eq!(hit_test(210.0, 115.0), Some(Hit::Seek(0.5)));
         assert_eq!(hit_test(5.0, 5.0), None);
         assert_eq!((slider_value(-9.0), slider_value(999.0)), (0.0, 1.0));
     }
@@ -295,7 +321,7 @@ mod tests {
             assert_eq!(pill_size(closed, 0.0), closed);
             assert_eq!(pill_size(closed, 1.0), EXPANDED);
         }
-        assert_eq!(pill_size(COLLAPSED, 0.5), (310.0, 91.0));
+        assert_eq!(pill_size(COLLAPSED, 0.5), (310.0, 102.0));
     }
 
     #[test]
@@ -305,6 +331,7 @@ mod tests {
             (PLAY, Hit::PlayPause),
             (NEXT, Hit::Next),
             (MUTE, Hit::Mute),
+            (MIC, Hit::Mic),
             (TIMER_LABEL, Hit::TimerPreset),
             (TIMER_TOGGLE, Hit::TimerToggle),
             (TIMER_RESET, Hit::TimerReset),
@@ -316,9 +343,24 @@ mod tests {
             );
             assert_eq!(hit_test(rect.x, rect.y + rect.h), None);
         }
-        for rect in [COVER, TITLE, ARTIST, CLOCK, PRAYER, HIJRI] {
+        for rect in [
+            COVER,
+            TITLE,
+            ARTIST,
+            CLOCK,
+            PRAYER,
+            HIJRI,
+            SONG_TIME,
+            SONG_LENGTH,
+        ] {
             assert_eq!(hit_test(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0), None);
         }
+    }
+
+    #[test]
+    fn formats_length() {
+        let format = |seconds| format_length(Duration::from_secs(seconds));
+        assert_eq!([0, 185, 3723].map(format), ["0:00", "3:05", "1:02:03"]);
     }
 
     #[test]

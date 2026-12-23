@@ -4,6 +4,7 @@ mod fullscreen;
 mod hijri;
 pub mod log;
 pub mod media;
+pub mod mic;
 pub mod prayer;
 pub mod render;
 pub mod screen;
